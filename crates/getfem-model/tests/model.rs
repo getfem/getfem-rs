@@ -427,3 +427,34 @@ fn set_variable_from_expression() {
   assert_eq!(md.variable("fb").unwrap(), &[1.0, 2.0]);
   assert!(md.set_variable("fc", "fa").is_err());
 }
+
+/// Newton through a singular point: x^2 = 4 from x = 1, the full first
+/// step lands on x = 2.5 where c Inv(x - 2.5) (c = 0) is NaN (a singular
+/// inverse, no error): the step halved (x = 1.75, residual 0.9375, not
+/// 2.25), then converged at 2
+#[test]
+fn newton_backs_off_a_singular_point() {
+  let mesh = regular_mesh(
+    &geotrans_descriptor("GT_PK(2,1)").unwrap(),
+    &[1, 1],
+    &[0.0; 2],
+    &[1.0; 2],
+  )
+  .unwrap();
+  let mim = MeshIm::new(&mesh).with_integration_method(2).unwrap();
+  let mut md = Model::new();
+  md.add_fixed_size_variable("x", &[1]).unwrap();
+  md.set_variable("x", &[1.0]).unwrap();
+  md.add_fixed_size_data("c", &[1], &[0.0]).unwrap();
+  md.add_term(
+    &mim,
+    None,
+    "(sqr(x) - 4 + c*Trace(Inv([x - 2.5, 0; 0, 1])))*Test_x",
+  )
+  .unwrap();
+  let rep = Newton::default().solve(&mut md, None).unwrap();
+  println!("{:?} {:?}", rep.status, rep.residuals);
+  assert!(rep.converged());
+  assert!((rep.residuals[1] - 0.9375).abs() < 1e-12);
+  assert!((md.variable("x").unwrap()[0] - 2.0).abs() < 1e-8);
+}

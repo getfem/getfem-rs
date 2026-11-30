@@ -70,8 +70,7 @@ fn lagrange_property_and_names() {
 #[test]
 #[allow(clippy::needless_range_loop)]
 fn qk_hierarchical_3d_spans_q2() {
-  // GetFEM builds FEM_QK_HIERARCHICAL(3,k) on the prism; the port builds the
-  // hexahedral element, which must span exactly the Q2 space
+  // the hexahedral element must span exactly the Q2 space
   let h = fem_descriptor("FEM_QK_HIERARCHICAL(3,2)").unwrap();
   let q = fem_descriptor("FEM_QK(3,2)").unwrap();
   assert_eq!(

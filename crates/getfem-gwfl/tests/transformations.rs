@@ -1,5 +1,5 @@
 //! M10: derivatives through an interpolate transformation that depends on
-//! a variable, checked by finite differences (GetFEM crashes there).
+//! a variable, checked by finite differences.
 
 mod common;
 

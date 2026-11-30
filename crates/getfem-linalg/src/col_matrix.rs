@@ -60,10 +60,13 @@ impl<T: Scalar> ColMatrix<T> {
 
   /// elem (column-major, rows dofs1, columns dofs2) added column by
   /// column, the rows sorted once (insertion sort) and merged into each
-  /// column; entries with abs value <= threshold are dropped, and None DOFs
+  /// column; entries with abs value <= threshold are dropped (NaN kept,
+  /// a NaN threshold keeps all), and None DOFs
   /// (not in a partial space) skipped. n: the dimension, for the reserve
   /// of a new column as GetFEM. rows: work, the sorted (row, position in
   /// elem) pairs.
+  // !(<=): NaN entries kept
+  #[allow(clippy::neg_cmp_op_on_partial_ord)]
   pub fn add_elem_matrix(
     &mut self,
     dofs1: &[Option<usize>],
@@ -94,7 +97,7 @@ impl<T: Scalar> ColMatrix<T> {
       let col = &mut self.cols[dof2];
       if col.is_empty() {
         col.reserve(maxest);
-        let kept = rows.iter().filter(|&&(_, k)| e[k].abs() > threshold);
+        let kept = rows.iter().filter(|&&(_, k)| !(e[k].abs() <= threshold));
         col.extend(kept.map(|&(c, k)| (c, e[k])));
         continue;
       }

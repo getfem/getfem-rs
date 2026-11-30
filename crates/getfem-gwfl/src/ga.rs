@@ -681,7 +681,7 @@ impl InstructionSet {
         }
       }
     }
-    if getfem_geom::geotrans::lu_inverse(inv, n).is_err() {
+    if getfem_geom::geotrans::lu_inverse(inv, n) == 0.0 {
       let names: Vec<&str> = cd
         .q
         .iter()

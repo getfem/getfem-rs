@@ -9,7 +9,6 @@ rust-version = "1.95"
 license = "LGPL-3.0-or-later"
 
 [workspace.dependencies]
-thiserror = "2"
 cc = "1"
 tracing = "0.1"
 getfem-geom = { path = "crates/getfem-geom" }

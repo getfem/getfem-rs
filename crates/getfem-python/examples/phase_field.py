@@ -4,9 +4,9 @@ demo_phase_field.py), u and phi Q2, the history field psi0_max at the
 integration points, pulled by a Dirichlet multiplier on the top and
 bottom faces. The demo's step control (load step halving, then a
 hand-tuned pseudo-dynamic term) is replaced by pseudo-viscous steps on phi
-where Newton fails: every load step is reached. The mesh is bilinear (the
-demo's affine GT_LINEAR_QK(2) ignores the fourth point of the cells the
-notch distorts). simulate(nx, strains, shear, on_step); run as a script:
+where Newton fails: every load step is reached. The mesh is bilinear: the
+notch makes some cells non-parallelograms. simulate(nx, strains, shear,
+on_step); run as a script:
 60 x 60 elements, 100 load steps, the reaction force per step to
 phase_field_forces.dat, the final state to phase_field.vtu."""
 import sys

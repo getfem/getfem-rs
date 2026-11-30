@@ -306,10 +306,10 @@ impl Cont {
 
   /// At (x, gamma), A = F_x(x, gamma): A^-1 f (f = F(x, gamma), if given)
   /// and A^-1 F_gamma, one factorization; A itself when there are no
-  /// condensed unknowns. With condensed unknowns q (GetFEM's continuation
-  /// leaves them at their start, DEVIATIONS) the solves go through the
-  /// condensation: A^-1 f = (K^-1 rhs, rq - kqj (K^-1 rhs)) and F_gamma by
-  /// the forward difference of the condensed rhs and of rq.
+  /// condensed unknowns. With condensed unknowns q (GetFEM refuses them,
+  /// DEVIATIONS) the solves go through the condensation: A^-1 f = (K^-1
+  /// rhs, rq - kqj (K^-1 rhs)) and F_gamma by the forward difference of the
+  /// condensed rhs and of rq.
   #[allow(clippy::type_complexity)]
   fn grad_solves(
     &mut self,

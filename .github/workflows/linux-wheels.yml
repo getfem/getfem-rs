@@ -1,0 +1,93 @@
+name: Linux Wheels
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  MUMPS_VERSION: 5.9.2
+  ARPACK_VERSION: 3.9.1
+
+jobs:
+  build:
+    # manylinux_2_28 (AlmaLinux 8): gcc, gfortran, patchelf, Pythons
+    runs-on: ubuntu-latest
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    env:
+      DEPS: /opt/deps
+
+    steps:
+    - name: Install OpenBLAS, Rust and maturin
+      run: |
+        dnf install -y openblas-devel
+        curl -sSf --retry 5 https://sh.rustup.rs | sh -s -- -y --profile minimal
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        /opt/python/cp312-cp312/bin/python -m venv /opt/venv
+        /opt/venv/bin/python -m pip install maturin
+        echo "/opt/venv/bin" >> "$GITHUB_PATH"
+
+    - name: Build MUMPS
+      # sequential, double only, one shared library as Debian's libdmumps_seq
+      run: |
+        curl -sSfL --retry 5 -O https://mumps-solver.org/MUMPS_${MUMPS_VERSION}.tar.gz
+        tar xzf MUMPS_${MUMPS_VERSION}.tar.gz
+        cd MUMPS_${MUMPS_VERSION}
+        sed -e 's/^CC .*/CC      = gcc/' \
+            -e 's/^FC .*/FC      = gfortran/' \
+            -e 's/^FL .*/FL      = gfortran/' \
+            -e 's/^LAPACK = .*/LAPACK = -lopenblas/' \
+            -e 's/^LIBBLAS = .*/LIBBLAS = -lopenblas/' \
+            -e 's/^OPTF .*/OPTF    = -O2 -fPIC -fallow-argument-mismatch/' \
+            -e 's/^OPTC .*/OPTC    = -O2 -fPIC -I./' \
+            -e 's/^OPTL .*/OPTL    = -O2/' \
+            Make.inc/Makefile.inc.generic.SEQ > Makefile.inc
+        make -j$(nproc) d
+        mkdir -p "$DEPS/lib"
+        gfortran -shared -o "$DEPS/lib/libdmumps_seq.so" -Wl,-soname,libdmumps_seq.so \
+          -Wl,--whole-archive lib/libdmumps.a lib/libmumps_common.a lib/libpord.a lib/libmpiseq.a \
+          -Wl,--no-whole-archive -lopenblas
+
+    - name: Build ARPACK-ng
+      # with its ISO C binding (dsaupd_c, dseupd_c)
+      run: |
+        curl -sSfL --retry 5 -o arpack-ng.tar.gz https://github.com/opencollab/arpack-ng/archive/refs/tags/${ARPACK_VERSION}.tar.gz
+        tar xzf arpack-ng.tar.gz
+        cd arpack-ng-${ARPACK_VERSION}
+        cmake -B build \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_PREFIX="$DEPS" \
+          -DCMAKE_INSTALL_LIBDIR=lib \
+          -DBUILD_SHARED_LIBS=ON \
+          -DICB=ON \
+          -DBLA_VENDOR=OpenBLAS
+        cmake --build build --parallel $(nproc)
+        cmake --install build
+
+    - name: Checkout getfem-rs
+      uses: actions/checkout@v7
+
+    - name: Build wheel
+      # one abi3 wheel for Python >= 3.12; repair bundles the libraries
+      run: |
+        export LIBRARY_PATH="$DEPS/lib" LD_LIBRARY_PATH="$DEPS/lib"
+        cd crates/getfem-python
+        maturin build --release \
+          --compatibility manylinux_2_28 \
+          --auditwheel repair \
+          -i /opt/python/cp312-cp312/bin/python \
+          -o /opt/wheelhouse
+
+    - name: Test wheel
+      # built with 3.12, tested with a newer Python: checks the abi3 claim
+      run: |
+        /opt/python/cp314-cp314/bin/python -m venv /opt/test
+        /opt/test/bin/python -m pip install /opt/wheelhouse/*.whl
+        cd /tmp
+        /opt/test/bin/python "$GITHUB_WORKSPACE/crates/getfem-python/examples/cantilever.py"
+
+    - name: Upload wheel as artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: getfem-rs-manylinux_2_28_x86_64-whl
+        path: /opt/wheelhouse/*.whl

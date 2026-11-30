@@ -108,8 +108,7 @@ impl RefElement {
       }
     } else if n >= 2 && **cvs == *cs::prism_p1_structure(n) {
       // the simplex of the first n - 1 directions times [0, 1]: x_k >= 0,
-      // x_n <= 1, sum of the first n - 1 <= 1 (GetFEM's org 1/n puts
-      // this face at sum = (n - 1)/n, DEVIATIONS)
+      // x_n <= 1, sum of the first n - 1 <= 1
       faces.extend((0..n).map(|k| HalfSpace::new(&zero, &e(k, 1.0))));
       faces.push(HalfSpace::new(&e(n - 1, 1.0), &e(n - 1, -1.0)));
       let mut org = vec![1.0 / (n - 1) as f64; n];

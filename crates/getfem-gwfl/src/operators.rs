@@ -175,10 +175,11 @@ fn frexp_exp(x: f64) -> i32 {
   b - 1022
 }
 
-fn inverse_of(a: &[f64], n: usize) -> OpResult<(f64, Small)> {
+/// singular: det 0, inf/NaN entries (a non-finite residual, not an error)
+fn inverse_of(a: &[f64], n: usize) -> (f64, Small) {
   let mut m = Small::from(a);
-  let det = lu_inverse(&mut m, n).map_err(|_| "Non invertible matrix".to_string())?;
-  Ok((det, m))
+  let det = lu_inverse(&mut m, n);
+  (det, m)
 }
 
 /// Pade approximants of exp (GetFEM expm, ported from Eigen/Unsupported):
@@ -323,7 +324,9 @@ impl Pade {
   fn exp(&self, n: usize) -> OpResult<(Small, Small)> {
     let u = mult(&self.a, &self.u1, n);
     let mut den = plus(&self.v, -1.0, &u);
-    lu_inverse(&mut den, n).map_err(|_| "Expm: singular Pade denominator".to_string())?;
+    if lu_inverse(&mut den, n) == 0.0 {
+      return Err("Expm: singular Pade denominator".to_string());
+    }
     let num = plus(&self.v, 1.0, &u);
     Ok((mult(&den, &num, n), den))
   }
@@ -840,20 +843,16 @@ fn delta(i: usize, j: usize) -> f64 {
 
 /// (I+Grad_u)^-T n normalized, with f = (I+Grad_u)^-1 and the norm of
 /// (I+Grad_u)^-T n
-fn transformed_unit_vector(
-  grad_u: &[f64],
-  nv: &[f64],
-  n: usize,
-) -> OpResult<(Vec<f64>, (Small, f64))> {
+fn transformed_unit_vector(grad_u: &[f64], nv: &[f64], n: usize) -> (Vec<f64>, (Small, f64)) {
   let mut f = Small::<9>::from(grad_u);
   add_diag(&mut f, 1.0, n);
-  lu_inverse(&mut f, n).map_err(|_| "Non invertible matrix".to_string())?;
+  lu_inverse(&mut f, n);
   let mut ndef: Vec<f64> = (0..n)
     .map(|a| (0..n).map(|b| f[b + n * a] * nv[b]).sum())
     .collect();
   let no = vect_norm2(&ndef);
   ndef.iter_mut().for_each(|x| *x /= no);
-  Ok((ndef, (f, no)))
+  (ndef, (f, no))
 }
 
 // ------------------------------------------------------------------ built-ins
@@ -1004,7 +1003,7 @@ impl NonlinearOperator for Builtin {
       Builtin::Det => out[0] = lu_det(t, n),
       Builtin::Inv => {
         out.copy_from_slice(t);
-        lu_inverse(out, n).map_err(|_| "Non invertible matrix".to_string())?;
+        lu_inverse(out, n);
       }
       // (these allocate their iterates)
       Builtin::Expm => out.copy_from_slice(&expm(t, n)?),
@@ -1054,7 +1053,7 @@ impl NonlinearOperator for Builtin {
       }
       // (I+Grad_u)^-T n / |(I+Grad_u)^-T n|
       Builtin::TransformedUnitVector => {
-        let (ndef, _) = transformed_unit_vector(t, args[1], n)?;
+        let (ndef, _) = transformed_unit_vector(t, args[1], n);
         out.copy_from_slice(&ndef);
       }
     }
@@ -1132,7 +1131,7 @@ impl NonlinearOperator for Builtin {
       }
       // det(M) M^-T
       Builtin::Det => {
-        let (det, inv) = inverse_of(t, n)?;
+        let (det, inv) = inverse_of(t, n);
         out.fill(0.0);
         if det != 0.0 {
           for j in 0..n {
@@ -1144,7 +1143,7 @@ impl NonlinearOperator for Builtin {
       }
       // -M^-1_ik M^-1_lj
       Builtin::Inv => {
-        let inv = inverse_of(t, n)?.1;
+        let inv = inverse_of(t, n).1;
         out.fill(0.0);
         for l in 0..n {
           for k in 0..n {
@@ -1162,7 +1161,7 @@ impl NonlinearOperator for Builtin {
         let l = logm(t, n)?;
         let d = expm_deriv(&l, n)?;
         let mut inv = d;
-        let det = lu_inverse(&mut inv, n * n).map_err(|_| "Non invertible matrix".to_string())?;
+        let det = lu_inverse(&mut inv, n * n);
         if det <= 0.0 {
           out.fill(0.0);
           (0..n * n).for_each(|i| out[i * (n * n + 1)] = 1.0);
@@ -1183,7 +1182,7 @@ impl NonlinearOperator for Builtin {
       // (I - Trace(M) M^-T/3)/det(M)^(1/3)
       Builtin::MatrixJ1 => {
         let tr = trace_f(t, n);
-        let (det, m) = inverse_of(t, n)?;
+        let (det, m) = inverse_of(t, n);
         if det > 0.0 {
           out.fill(0.0);
           for j in 0..n {
@@ -1198,7 +1197,7 @@ impl NonlinearOperator for Builtin {
       // (Trace(M) I - M^T - 2 i2(M) M^-T/3)/det(M)^(2/3)
       Builtin::MatrixJ2 => {
         let (tr, i2) = tr_i2(t, n);
-        let (det, m) = inverse_of(t, n)?;
+        let (det, m) = inverse_of(t, n);
         out.fill(0.0);
         for j in 0..n {
           for a in 0..n {
@@ -1255,7 +1254,7 @@ impl NonlinearOperator for Builtin {
       // w.r.t. Grad_u: -G_ik ndef_j, G = (I - ndef x ndef)(I+Grad_u)^-T;
       // w.r.t. n: (I - ndef x ndef)(I+Grad_u)^-T/|(I+Grad_u)^-T n|
       Builtin::TransformedUnitVector => {
-        let (ndef, (f, no)) = transformed_unit_vector(t, args[1], n)?;
+        let (ndef, (f, no)) = transformed_unit_vector(t, args[1], n);
         // f ndef
         let aux: Vec<f64> = (0..n)
           .map(|k| (0..n).map(|j| f[k + n * j] * ndef[j]).sum())
@@ -1323,7 +1322,7 @@ impl NonlinearOperator for Builtin {
       }
       // det(M) (M^-1_ji M^-1_lk - M^-1_jk M^-1_li)
       Builtin::Det => {
-        let (det, inv) = inverse_of(t, n)?;
+        let (det, inv) = inverse_of(t, n);
         out.fill(0.0);
         if det != 0.0 {
           for l in 0..n {
@@ -1340,7 +1339,7 @@ impl NonlinearOperator for Builtin {
       }
       // M^-1_ik M^-1_lm M^-1_nj + M^-1_im M^-1_nk M^-1_lj
       Builtin::Inv => {
-        let v = inverse_of(t, n)?.1;
+        let v = inverse_of(t, n).1;
         let m = |r: usize, c: usize| v[r + n * c];
         out.fill(0.0);
         let mut it = 0;
@@ -1371,7 +1370,7 @@ impl NonlinearOperator for Builtin {
       }
       Builtin::MatrixJ1 => {
         let tr = trace_f(t, n);
-        let (det, m) = inverse_of(t, n)?;
+        let (det, m) = inverse_of(t, n);
         if det > 0.0 {
           let mi = |r: usize, c: usize| m[r + n * c];
           out.fill(0.0);
@@ -1393,7 +1392,7 @@ impl NonlinearOperator for Builtin {
       }
       Builtin::MatrixJ2 => {
         let (tr, i2) = tr_i2(t, n);
-        let (det, m) = inverse_of(t, n)?;
+        let (det, m) = inverse_of(t, n);
         let mi = |r: usize, c: usize| m[r + n * c];
         out.fill(0.0);
         for l in 0..n {

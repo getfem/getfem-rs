@@ -1,17 +1,16 @@
 //! Phase field fracture of a notched plate (GetFEM's
-//! interface/tests/python/demo_phase_field.py): u and phi Q2, the history
-//! field psi0_max at the integration points, pulled by a Dirichlet
-//! multiplier on the top and bottom faces. The demo's step control (load
-//! step halving, then a hand-tuned pseudo-dynamic term) is replaced by
-//! pseudo-viscous steps on phi where Newton fails: every load step is
-//! reached (the port of the demo itself is tests/phase_field.rs). The mesh is
-//! bilinear (the demo's affine GT_LINEAR_QK(2) ignores the fourth point of
-//! the cells the notch distorts). Writes the reaction force per step (and
-//! its pseudo-viscous steps) to target/showcase/phase_field_forces.dat and
-//! the final state to phase_field.vtu. Optional arguments: elements per
-//! side (default 60, as the demo), load steps (default 100), load case:
-//! tension (the demo: top and bottom faces pulled apart, u = eps [0; y]) or
-//! shear (moved along the faces, u = eps [y; 0]).
+//! interface/tests/python/demo_phase_field.py): u and phi Q2, the history field
+//! psi0_max at the integration points, pulled by a Dirichlet multiplier on the
+//! top and bottom faces. The demo's step control (load step halving, then a
+//! hand-tuned pseudo-dynamic term) is replaced by pseudo-viscous steps on phi
+//! where Newton fails: every load step is reached (the port of the demo itself
+//! is tests/phase_field.rs). The mesh is bilinear: the notch makes some cells
+//! non-parallelograms. Writes the reaction force per step (and its
+//! pseudo-viscous steps) to target/showcase/phase_field_forces.dat and the
+//! final state to phase_field.vtu. Optional arguments: elements per side
+//! (default 60, as the demo), load steps (default 100), load case: tension (the
+//! demo: top and bottom faces pulled apart, u = eps [0; y]) or shear (moved
+//! along the faces, u = eps [y; 0]).
 
 use std::io::Write;
 
@@ -59,8 +58,7 @@ fn mesh(nx: usize, ny: usize) -> Mesh {
     .collect();
   let gap = 1e-5;
   let m = Mesh::new(2);
-  // bilinear: the notch makes some cells non-parallelograms (the demo's
-  // affine GT_LINEAR_QK(2) ignores their fourth point)
+  // bilinear: the notch makes some cells non-parallelograms
   let gt = geotrans_descriptor("GT_QK(2,1)").unwrap();
   // lower half, then the upper half; the points of the notch (x < 0 on
   // y = 0) moved apart by the gap, the others merged

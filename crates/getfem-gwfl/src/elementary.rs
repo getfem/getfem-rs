@@ -59,8 +59,8 @@ fn vector_basis(
 fn projection(src: &ElemFem, pf2: &PFem, n: usize, swap: bool) -> Result<Mat> {
   let pf1 = src.pf;
   let (d1, d2) = (pf1.estimated_degree(), pf2.estimated_degree());
-  // GetFEM: d1 + d2, exact on parallelepipeds (rules per direction) but
-  // not for the mass matrices on simplices
+  // d1 + d2 is exact on parallelepipeds (rules per direction), not for the
+  // mass matrices on simplices
   let degree = if simplex(src, pf1.dim(), "projection")? {
     (d1 + d2).max(2 * d1).max(2 * d2)
   } else {

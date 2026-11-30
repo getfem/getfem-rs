@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use getfem_fem::fem::{FemCtx, PFem, Vectorial, real_base_values_at};
-use getfem_geom::geotrans::{PGeoTrans, PointGeom};
+use getfem_geom::geotrans::{PGeoTrans, PointGeom, compute_unit_element_normal};
 use getfem_geom::mesh::{Mesh, MeshData};
 use getfem_geom::region::{Region, RegionSet};
 use getfem_geom::search::RTree;
@@ -187,7 +187,7 @@ impl DPoint {
       None => {
         let n = self.geo.b.nrows();
         let mut v = vec![0.0; n];
-        crate::workspace::unit_normal_of_k(self.geo.k.data(), n, &mut v);
+        compute_unit_element_normal(self.geo.k.data(), n, &mut v);
         v
       }
     };

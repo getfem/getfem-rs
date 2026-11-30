@@ -23,7 +23,7 @@ and goes beyond the original in speed and correctness:
   error, Newton reports which of its phases converged.
 
 The tests check results against exact solutions and invariances. The
-tests against GetFEM's own results (reference data of GetFEM c5433d32) are
+tests against GetFEM's own results (reference data of GetFEM ac60e6ed) are
 the crate `getfem-tests`: in the repository, and in a separate archive
 `getfem-rs-tests-0.9.1.tar.gz` that unpacks into this tree. Where GetFEM
 has a defect, GetFEM-rs does not reproduce it.
@@ -112,7 +112,9 @@ its own sequential problem (e.g. a task farm with mpi4py), and without
 `mpirun` the MPI build runs sequential jobs. On several ranks an
 assembled matrix is each rank's part (summed by MUMPS, also in
 `gf.linsolve_mumps`, `gf.eigsh`, `gf.MumpsContext`), scalars and vectors
-are whole on every rank.
+are whole on every rank. An assembly failing on one rank fails on all;
+start scripts with `python -m mpi4py` so that any other uncaught
+exception aborts all ranks instead of leaving them waiting.
 
 ```python
 import getfem_rs as gf

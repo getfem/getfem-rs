@@ -1,16 +1,25 @@
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum Error {
-  #[error("invalid argument: {0}")]
   InvalidArgument(String),
-  #[error("parse error: {0}")]
   Parse(String),
-  #[error("singular matrix")]
   Singular,
-  #[error("not implemented: {0}")]
   NotImplemented(&'static str),
-  #[error(transparent)]
   Linalg(getfem_linalg::Error),
 }
+
+impl std::fmt::Display for Error {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
+      Error::Parse(m) => write!(f, "parse error: {m}"),
+      Error::Singular => f.write_str("singular matrix"),
+      Error::NotImplemented(m) => write!(f, "not implemented: {m}"),
+      Error::Linalg(e) => write!(f, "{e}"),
+    }
+  }
+}
+
+impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 

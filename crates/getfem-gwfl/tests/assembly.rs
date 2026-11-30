@@ -130,3 +130,68 @@ fn mirrored_test_terms() {
   assert!(err < 1e-13 * scale, "K + K^T: {err:.1e}");
   assert!(err_m < 1e-13 * scale, "Test_u.Test2_u: {err_m:.1e}");
 }
+
+/// A singular matrix inverted at the points (u = -X: I + Grad_u = 0) is
+/// not an error (DEVIATIONS: GetFEM stops): Inv and the deformed normal
+/// give a non-finite potential and residual; the hyperelastic laws their
+/// 1e200 for det F <= 0 (as GetFEM), also through their derivatives
+#[test]
+fn singular_inverse_is_not_an_error() {
+  let (m, mim) = unit_square("GT_PK(2,1)", 2);
+  let mf = MeshFem::new(&m, 2)
+    .with_classical_finite_element(1)
+    .unwrap();
+  let mut ws = Workspace::new();
+  ws.add_fem_variable("u", &mf).unwrap();
+  ws.set_variable("u", "-X").unwrap();
+  let bnd = outer_faces_of_mesh(&m);
+  // (expression, region, highest order, non-finite potential, residual
+  // and tangent)
+  let cases = [
+    ("Trace(Inv(Id(2)+Grad_u))", None, 2, true),
+    // (no second derivative of Transformed_unit_vector)
+    (
+      "Norm_sqr(Transformed_unit_vector(Grad_u,Normal))",
+      Some(&bnd),
+      1,
+      true,
+    ),
+    (
+      "Plane_Strain_Compressible_Neo_Hookean_potential(Grad_u,[1;1.5])",
+      None,
+      2,
+      false,
+    ),
+    (
+      "Plane_Strain_Compressible_Mooney_Rivlin_potential(Grad_u,[1;1;1.5])",
+      None,
+      2,
+      false,
+    ),
+    (
+      "Plane_Strain_Ciarlet_Geymonat_potential(Grad_u,[1;1;0.5])",
+      None,
+      2,
+      false,
+    ),
+  ];
+  for (e, rg, top, non_finite) in cases {
+    for order in 0..=top {
+      ws.clear_expressions();
+      ws.add_expression(e, &mim, rg).unwrap();
+      ws.assembly(order, false)
+        .unwrap_or_else(|err| panic!("{e} order {order}: {err}"));
+      let finite = match order {
+        0 => ws.assembled_potential().is_finite(),
+        1 => ws.assembled_vector().iter().all(|x| x.is_finite()),
+        // non-finite entries kept in the matrix
+        _ => {
+          let ones = vec![1.0; ws.nb_dof()];
+          let k = ws.assembled_matrix().to_csr();
+          k.matvec(&ones).unwrap().iter().all(|x| x.is_finite())
+        }
+      };
+      assert!(!(non_finite && finite), "{e} order {order}: finite");
+    }
+  }
+}

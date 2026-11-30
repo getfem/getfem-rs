@@ -12,8 +12,8 @@ use getfem_fem::integration::PIntegration;
 use getfem_fem::mesh_fem::{MeshFem, MfDofs, Reduction};
 use getfem_fem::mesh_im::{Ims, MeshIm};
 use getfem_fem::precomp::{FemPrecomp, GeoPrecomp, fem_precomp, geo_precomp};
-use getfem_geom::geotrans::PGeoTrans;
 use getfem_geom::geotrans::PointGeom;
+use getfem_geom::geotrans::{PGeoTrans, compute_unit_element_normal};
 use getfem_geom::region::{ALL, Region, RegionArg};
 use getfem_linalg::{ColMatrix, RsVector, add_to_rsvector};
 
@@ -1288,7 +1288,7 @@ impl Workspace {
     match order {
       0 => {
         let mut s = 0.0;
-        for (mim, rg, es) in groups(terms) {
+        on_all_ranks(groups(terms).into_iter().try_for_each(|(mim, rg, es)| {
           self.assemble_with(
             &es,
             mim,
@@ -1296,8 +1296,8 @@ impl Workspace {
             0,
             &mut EntriesTarget(|_, _, x| s += x, 1),
             None,
-          )?;
-        }
+          )
+        }))?;
         let mut s = [s];
         getfem_mpi::sum(&mut s);
         self.assembled.potential = s[0];
@@ -1311,7 +1311,7 @@ impl Workspace {
           true => vec![0.0; n],
           false => std::mem::take(v),
         };
-        for (mim, rg, es) in groups(terms) {
+        on_all_ranks(groups(terms).into_iter().try_for_each(|(mim, rg, es)| {
           self.assemble_with(
             &es,
             mim,
@@ -1319,8 +1319,8 @@ impl Workspace {
             1,
             &mut EntriesTarget(|i, _, x| w[i] += x, n),
             None,
-          )?;
-        }
+          )
+        }))?;
         if mpi {
           getfem_mpi::sum(&mut w);
           v.iter_mut().zip(&w).for_each(|(a, b)| *a += b);
@@ -1342,15 +1342,16 @@ impl Workspace {
           }
           false => None,
         };
-        for (mim, rg, es) in groups(terms) {
+        // (also without sums here: the ranks meet at the next reduction)
+        on_all_ranks(groups(terms).into_iter().try_for_each(|(mim, rg, es)| {
           let d = mim.linked_mesh().dim();
           let mut target = MatrixTarget {
             k: &mut *k,
             n: d,
             sort: vec![],
           };
-          self.assemble_with(&es, mim, rg, 2, &mut target, cond.as_mut())?;
-        }
+          self.assemble_with(&es, mim, rg, 2, &mut target, cond.as_mut())
+        }))?;
         if let Some(mut c) = cond {
           // MPI: summed over the ranks (GetFEM: V and unreduced_V); the
           // matrices stay each rank's
@@ -2244,7 +2245,7 @@ impl crate::ga::Ext for GaEnv<'_> {
       std::mem::take(&mut self.cols1),
     );
     // the norm once for the components
-    let ninf = elem.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let ninf = elem_ninf(elem);
     for c in 0..q {
       r1.clear();
       r1.extend(ra.chunks_exact(q).map(|x| x[c]));
@@ -2528,7 +2529,7 @@ impl crate::ga::Ext for GaEnv<'_> {
             Some(f2) => unit_normal(&geo, &gt.normals()[*f2]),
             None => {
               let mut v = vec![0.0; mesh.dim()];
-              unit_normal_of_k(geo.k.data(), v.len(), &mut v);
+              compute_unit_element_normal(geo.k.data(), v.len(), &mut v);
               v
             }
           };
@@ -3422,6 +3423,30 @@ fn groups<'a>(
   groups
 }
 
+/// An assembly's result on every MPI rank: an error on one rank is an
+/// error on all (no rank left waiting in a reduction); the others name
+/// the lowest failing rank
+fn on_all_ranks(res: Result<()>) -> Result<()> {
+  if getfem_mpi::size() == 1 {
+    return res;
+  }
+  let rank = getfem_mpi::rank();
+  // the lowest failing rank, as max of -rank (no failure: -size)
+  let mut f = [match res {
+    Ok(()) => -(getfem_mpi::size() as f64),
+    Err(_) => -(rank as f64),
+  }];
+  getfem_mpi::max(&mut f);
+  let failed = -f[0] as usize;
+  match res {
+    Err(e) => Err(e),
+    Ok(()) if failed < getfem_mpi::size() => Err(Error::InvalidArgument(format!(
+      "assembly failed on MPI rank {failed}"
+    ))),
+    ok => ok,
+  }
+}
+
 // the rare per-element work of assemble_elems, out of line (a compact
 // element loop: lean by default)
 
@@ -3543,7 +3568,7 @@ fn element_curvature(
   }
   let b = &geo.b;
   let mut nrm = [0.0; 3];
-  unit_normal_of_k(&geo.k, n, &mut nrm[..n]);
+  compute_unit_element_normal(&geo.k, n, &mut nrm[..n]);
   // b_ac = n . G hess(phi)_ac
   let gh = gt.hess(xref);
   let g = &geo.g;
@@ -3567,26 +3592,9 @@ fn element_curvature(
   Ok(())
 }
 
-/// unit normal of a curve in 2D or a surface in 3D, oriented by the
-/// parametrization: (K_21, -K_11) in 2D, K_1 x K_2 in 3D (K n x p
-/// column-major)
-pub(crate) fn unit_normal_of_k(k: &[f64], n: usize, out: &mut [f64]) {
-  if n == 2 {
-    out.copy_from_slice(&[k[1], -k[0]]);
-  } else {
-    out.copy_from_slice(&[
-      k[1] * k[5] - k[2] * k[4],
-      k[2] * k[3] - k[0] * k[5],
-      k[0] * k[4] - k[1] * k[3],
-    ]);
-  }
-  let nn = out.iter().map(|v| v * v).sum::<f64>().sqrt();
-  out.iter_mut().for_each(|v| *v /= nn);
-}
-
 /// Normal inside element cv (not on a face): the element's own unit normal
 /// on a curve in 2D or a surface in 3D (as element_curvature); undefined,
-/// an error, on other element dimensions (GetFEM: an empty vector)
+/// an error, on other element dimensions (GetFEM: an error everywhere)
 #[inline(never)]
 fn element_unit_normal(geo: &crate::ga::GeoCtx, cv: usize, out: &mut [f64]) -> Result<()> {
   if geo.p + 1 != geo.n || !(geo.n == 2 || geo.n == 3) {
@@ -3595,7 +3603,7 @@ fn element_unit_normal(geo: &crate::ga::GeoCtx, cv: usize, out: &mut [f64]) -> R
       geo.p, geo.n
     )));
   }
-  unit_normal_of_k(&geo.k, geo.n, out);
+  compute_unit_element_normal(&geo.k, geo.n, out);
   Ok(())
 }
 
@@ -3862,6 +3870,18 @@ struct PtField {
 
 /// Where an assembly goes: entries (scalars, vectors), element matrices
 /// m[t1 + na*t2] on the test DOFs ra (rows), rb (columns).
+/// Sup norm of an element matrix, NaN if an entry is not finite: such a
+/// matrix is added whole (no entry dropped as small, not skipped as zero)
+fn elem_ninf(m: &[f64]) -> f64 {
+  m.iter().fold(0.0, |a: f64, v| {
+    if a.is_nan() || !v.is_finite() {
+      f64::NAN
+    } else {
+      a.max(v.abs())
+    }
+  })
+}
+
 trait AssemblyTarget {
   fn entry(&mut self, i: usize, j: usize, v: f64);
   fn elem(&mut self, ra: &[Option<usize>], rb: &[Option<usize>], m: &[f64]);
@@ -4001,7 +4021,7 @@ impl AssemblyTarget for ThreadTarget {
   }
 
   fn elem(&mut self, ra: &[Option<usize>], rb: &[Option<usize>], m: &[f64]) {
-    let ninf = m.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let ninf = elem_ninf(m);
     self.elem_norm(ra, rb, m, ninf);
   }
 
@@ -4206,7 +4226,7 @@ impl<S: AssemblyTarget + ?Sized> AssemblyTarget for UnreducedTarget<'_, S> {
     }
   }
   fn elem(&mut self, ra: &[Option<usize>], rb: &[Option<usize>], m: &[f64]) {
-    let ninf = m.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let ninf = elem_ninf(m);
     self.elem_norm(ra, rb, m, ninf);
   }
   fn elem_norm(&mut self, ra: &[Option<usize>], rb: &[Option<usize>], m: &[f64], ninf: f64) {
@@ -4277,7 +4297,7 @@ impl AssemblyTarget for MatrixTarget<'_> {
   }
 
   fn elem(&mut self, ra: &[Option<usize>], rb: &[Option<usize>], m: &[f64]) {
-    let ninf = m.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let ninf = elem_ninf(m);
     self.elem_norm(ra, rb, m, ninf);
   }
 

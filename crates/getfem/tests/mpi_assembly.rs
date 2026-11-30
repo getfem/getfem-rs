@@ -2,7 +2,8 @@
 //! getfem::mpi::init (each process all elements) and after (each its part,
 //! summed); interpolation on Lagrange nodes, ImData points and mesh points
 //! and the local projection, the same; a system of each rank's matrix part
-//! solved by MUMPS; ci/mpi.sh runs it on 1, 2 and 4 ranks. Process-wide MPI: a test
+//! solved by MUMPS; an assembly failing on one rank fails on all;
+//! ci/mpi.sh runs it on 1, 2 and 4 ranks. Process-wide MPI: a test
 //! binary of its own, one test.
 
 use getfem::fem::im_data::ImData;
@@ -144,5 +145,41 @@ fn same_assembly_on_any_ranks() {
     .zip(&b)
     .fold(0.0f64, |a, (x, y)| a.max((x - y).abs()));
   assert!(d <= 1e-12 * nb, "{d} {nb}");
+  failure_on_one_rank(&m);
   drop(mpi);
+}
+
+/// an assembly failing on the rank of element 0 only (a singular block of
+/// the internal q there: a = 0) fails on every rank, none left waiting
+fn failure_on_one_rank(m: &Mesh) {
+  let mf = MeshFem::new(m, 1).with_classical_finite_element(1).unwrap();
+  let mf0 = MeshFem::new(m, 1)
+    .with_classical_discontinuous_finite_element(0)
+    .unwrap();
+  let mim = MeshIm::new(m).with_integration_method(2).unwrap();
+  let imd = ImData::new(&mim, -1, &[]).unwrap();
+  let mut a = vec![1.0; mf0.nb_dof().unwrap()];
+  a[mf0.ind_basic_dof_of_element(0).unwrap()[0]] = 0.0;
+  let mut ws = Workspace::new();
+  ws.add_fem_variable("u", &mf).unwrap();
+  ws.add_internal_im_variable("q", &imd).unwrap();
+  ws.add_fem_data("a", &mf0, &a).unwrap();
+  ws.add_expression("Grad_u.Grad_Test_u + (a*q - u)*Test_q", &mim, -1)
+    .unwrap();
+  ws.set_assembled_vector(vec![0.0; ws.nb_dof()]);
+  let err = ws.assembly(2, true).unwrap_err().to_string();
+  let mine = m.snapshot().mpi_region().convexes().any(|cv| cv == 0);
+  let mut owner = [if mine {
+    getfem::mpi::rank() as f64
+  } else {
+    0.0
+  }];
+  getfem::mpi::sum(&mut owner);
+  match mine {
+    true => assert!(err.contains("singular block"), "{err}"),
+    false => assert!(
+      err.contains(&format!("assembly failed on MPI rank {}", owner[0])),
+      "{err}"
+    ),
+  }
 }

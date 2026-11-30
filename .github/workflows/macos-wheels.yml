@@ -1,0 +1,101 @@
+name: macOS Wheels
+
+on:
+  # manual only until the first successful run
+  workflow_dispatch:
+
+env:
+  MUMPS_VERSION: 5.9.2
+  ARPACK_VERSION: 3.9.1
+
+jobs:
+  build:
+    # Apple Silicon; Homebrew gfortran and OpenBLAS, clang for C
+    runs-on: macos-15
+    env:
+      DEPS: /Users/runner/deps
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+
+    steps:
+    - name: Install gfortran, OpenBLAS and Python tools
+      run: |
+        brew install gcc openblas
+        echo "OPENBLAS=$(brew --prefix openblas)" >> "$GITHUB_ENV"
+
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: |
+          3.14
+          3.12
+
+    - name: Set up maturin and delocate
+      run: |
+        python3.12 -m venv "$RUNNER_TEMP/venv"
+        "$RUNNER_TEMP/venv/bin/python" -m pip install maturin delocate
+        echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+    - name: Build MUMPS
+      # as on Linux; Apple's linker: -force_load per archive, absolute install name
+      run: |
+        curl -sSfL --retry 5 -O https://mumps-solver.org/MUMPS_${MUMPS_VERSION}.tar.gz
+        tar xzf MUMPS_${MUMPS_VERSION}.tar.gz
+        cd MUMPS_${MUMPS_VERSION}
+        sed -e 's/^CC .*/CC      = clang/' \
+            -e 's/^FC .*/FC      = gfortran/' \
+            -e 's/^FL .*/FL      = gfortran/' \
+            -e "s|^LAPACK = .*|LAPACK = -L$OPENBLAS/lib -lopenblas|" \
+            -e "s|^LIBBLAS = .*|LIBBLAS = -L$OPENBLAS/lib -lopenblas|" \
+            -e 's/^OPTF .*/OPTF    = -O2 -fPIC -fallow-argument-mismatch/' \
+            -e 's/^OPTC .*/OPTC    = -O2 -fPIC -I./' \
+            -e 's/^OPTL .*/OPTL    = -O2/' \
+            Make.inc/Makefile.inc.generic.SEQ > Makefile.inc
+        make -j$(sysctl -n hw.ncpu) d
+        mkdir -p "$DEPS/lib"
+        gfortran -dynamiclib -o "$DEPS/lib/libdmumps_seq.dylib" \
+          -Wl,-install_name,"$DEPS/lib/libdmumps_seq.dylib" \
+          -Wl,-force_load,lib/libdmumps.a -Wl,-force_load,lib/libmumps_common.a \
+          -Wl,-force_load,lib/libpord.a -Wl,-force_load,lib/libmpiseq.a \
+          -L"$OPENBLAS/lib" -lopenblas
+
+    - name: Build ARPACK-ng
+      run: |
+        curl -sSfL --retry 5 -o arpack-ng.tar.gz https://github.com/opencollab/arpack-ng/archive/refs/tags/${ARPACK_VERSION}.tar.gz
+        tar xzf arpack-ng.tar.gz
+        cd arpack-ng-${ARPACK_VERSION}
+        cmake -B build \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_PREFIX="$DEPS" \
+          -DCMAKE_INSTALL_LIBDIR=lib \
+          -DCMAKE_INSTALL_NAME_DIR="$DEPS/lib" \
+          -DCMAKE_PREFIX_PATH="$OPENBLAS" \
+          -DBUILD_SHARED_LIBS=ON \
+          -DICB=ON \
+          -DBLA_VENDOR=OpenBLAS
+        cmake --build build --parallel $(sysctl -n hw.ncpu)
+        cmake --install build
+
+    - name: Checkout getfem-rs
+      uses: actions/checkout@v7
+
+    - name: Build wheel
+      # delocate bundles the libraries (maturin's repair is Linux only)
+      run: |
+        export RUSTFLAGS="-L native=$DEPS/lib -L native=$OPENBLAS/lib"
+        cd crates/getfem-python
+        maturin build --release -i python3.12 -o "$RUNNER_TEMP/dist"
+        delocate-wheel -v -w "$RUNNER_TEMP/wheelhouse" "$RUNNER_TEMP"/dist/*.whl
+
+    - name: Test wheel
+      # built with 3.12, tested with a newer Python: checks the abi3 claim
+      run: |
+        python3.14 -m venv "$RUNNER_TEMP/test"
+        "$RUNNER_TEMP/test/bin/python" -m pip install "$RUNNER_TEMP"/wheelhouse/*.whl
+        cd "$RUNNER_TEMP"
+        "$RUNNER_TEMP/test/bin/python" "$GITHUB_WORKSPACE/crates/getfem-python/examples/cantilever.py"
+
+    - name: Upload wheel as artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: getfem-rs-macosx_arm64-whl
+        path: ${{ runner.temp }}/wheelhouse/*.whl

@@ -576,9 +576,9 @@ pub struct PointGeom {
 }
 
 /// Inverse in place of a column-major n x n matrix, n <= 3, and its
-/// determinant (GetFEM bgeot::lu_inverse, closed forms); None if singular.
-fn small_inverse(a: &mut [f64]) -> Option<f64> {
-  let det = match a.len() {
+/// determinant (closed forms; inf/NaN entries if singular).
+fn small_inverse(a: &mut [f64]) -> f64 {
+  match a.len() {
     1 => {
       let det = a[0];
       a[0] = 1.0 / det;
@@ -617,9 +617,8 @@ fn small_inverse(a: &mut [f64]) -> Option<f64> {
       ]);
       det
     }
-    _ => return None,
-  };
-  (det != 0.0).then_some(det)
+    _ => unreachable!("small_inverse: n <= 3"),
+  }
 }
 
 /// Determinant of a column-major n x n matrix (bgeot::lu_det): closed
@@ -640,15 +639,41 @@ pub fn lu_det(a: &[f64], n: usize) -> f64 {
   }
 }
 
-/// Inverse in place of a column-major n x n matrix and its determinant
-/// (bgeot::lu_inverse); Singular if not invertible.
-pub fn lu_inverse(a: &mut [f64], n: usize) -> Result<f64> {
-  if n <= 3 {
-    return small_inverse(&mut a[..n * n]).ok_or(Error::Singular);
+/// Unit normal of an element of a curve in 2D or a surface in 3D, oriented
+/// by its parametrization (K n x p, column-major)
+pub fn compute_unit_element_normal(k: &[f64], n: usize, out: &mut [f64]) {
+  if n == 2 {
+    out.copy_from_slice(&[k[1], -k[0]]);
+  } else {
+    out.copy_from_slice(&[
+      k[1] * k[5] - k[2] * k[4],
+      k[2] * k[3] - k[0] * k[5],
+      k[0] * k[4] - k[1] * k[3],
+    ]);
   }
-  let lu = Lu::new(&Mat::from_data(&[n, n], a[..n * n].to_vec())?)?;
-  a[..n * n].copy_from_slice(lu.inverse().data());
-  Ok(lu.det())
+  let nn = out.iter().map(|v| v * v).sum::<f64>().sqrt();
+  out.iter_mut().for_each(|v| *v /= nn);
+}
+
+/// Inverse in place of a column-major n x n matrix and its determinant
+/// (bgeot::lu_inverse without assertion): singular, the determinant is 0
+/// and the entries inf/NaN (n <= 3) or NaN; callers needing an error check
+/// the determinant.
+pub fn lu_inverse(a: &mut [f64], n: usize) -> f64 {
+  let a = &mut a[..n * n];
+  if n <= 3 {
+    return small_inverse(a);
+  }
+  match Mat::from_data(&[n, n], a.to_vec()).and_then(|m| Lu::new(&m)) {
+    Ok(lu) => {
+      a.copy_from_slice(lu.inverse().data());
+      lu.det()
+    }
+    Err(_) => {
+      a.fill(f64::NAN);
+      0.0
+    }
+  }
 }
 
 /// c = a b, column-major slices a (m x k), b (k x n), as Tensor::matmul.
@@ -717,7 +742,10 @@ pub fn pseudo_inverse_small(k: &[f64], n: usize, p: usize, b: &mut [f64]) -> Res
   };
   if n == p {
     a[..n * n].copy_from_slice(&k[..n * n]);
-    let j = lu_inverse(a, n)?;
+    let j = lu_inverse(a, n);
+    if j == 0.0 {
+      return Err(Error::Singular);
+    }
     // B = K^-T (fixed sizes unrolled)
     match n {
       1 => b[0] = a[0],
@@ -739,7 +767,10 @@ pub fn pseudo_inverse_small(k: &[f64], n: usize, p: usize, b: &mut [f64]) -> Res
       a[i + p * j] = (0..n).map(|l| k[l + i * n] * k[l + j * n]).sum();
     }
   }
-  let d = lu_inverse(a, p)?;
+  let d = lu_inverse(a, p);
+  if d == 0.0 {
+    return Err(Error::Singular);
+  }
   matmul_into(k, a, (n, p, p), b);
   Ok(d.abs().sqrt())
 }

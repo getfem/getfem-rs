@@ -8,6 +8,7 @@ use crate::mesh::{Mesh, MeshData};
 use crate::simplexify::simplexified;
 use crate::{Error, Result};
 use getfem_linalg::tensor::Mat;
+use getfem_linalg::{vect_dist2, vect_sp};
 
 fn axpy(a: &mut [f64], s: f64, v: &[f64]) {
   a.iter_mut().zip(v).for_each(|(x, y)| *x += s * y);
@@ -366,8 +367,7 @@ pub fn regular_ball_mesh(
 /// the shell (nsubdiv = [around, across]); the copies by symmetry as
 /// regular_ball_mesh. An org of dimension dim(pgt) + 1: the sphere of
 /// that radius itself (a circle in 2D, a surface in 3D: elements of
-/// dimension dim(pgt), nsubdiv[0] around; thickness, nsubdiv[1] unused;
-/// GetFEM: none).
+/// dimension dim(pgt), nsubdiv[0] around; thickness, nsubdiv[1] unused).
 pub fn regular_ball_shell_mesh(
   pgt: &PGeoTrans,
   org: &[f64],
@@ -432,8 +432,50 @@ pub fn regular_ball_shell_mesh(
     add_convexes_of(&mut m, &m0)?;
   }
   symmetric_copies(&mut m, symmetries)?;
+  if surface {
+    orient_outwards(&mut m)?;
+  }
   m.translate(org)?;
   Ok(m.into())
+}
+
+/// The elements of a sphere centred at the origin
+fn orient_outwards(m: &mut MeshData) -> Result<()> {
+  let n = m.dim();
+  let mut out = MeshData::new(n);
+  for cv in m.convex_index().collect::<Vec<_>>() {
+    let pgt = m.trans_of_convex(cv);
+    let g = m.points_of_convex(cv);
+    let nodes = pgt.geometric_nodes();
+    let mut xc = vec![0.0; pgt.dim()];
+    for x in nodes {
+      axpy(&mut xc, 1.0 / nodes.len() as f64, x);
+    }
+    let mut nrm = [0.0; 3];
+    gt::compute_unit_element_normal(g.matmul(&pgt.grad(&xc)).data(), n, &mut nrm[..n]);
+    let mut pts: Vec<&[f64]> = (0..g.ncols()).map(|j| g.col(j)).collect();
+    if vect_sp(&nrm[..n], &pgt.transform(&xc, &g)?) < 0.0 {
+      // reversed by a symmetry of the reference element
+      for (i, xi) in nodes.iter().enumerate() {
+        let mut xs = xi.clone();
+        if xs.len() == 1 {
+          xs[0] = 1.0 - xs[0];
+        } else {
+          xs.swap(0, 1);
+        }
+        let k = nodes
+          .iter()
+          .position(|y| vect_dist2(y, &xs) < 1e-10)
+          .ok_or(Error::NotImplemented(
+            "orient_outwards: element not symmetric",
+          ))?;
+        pts[i] = g.col(k);
+      }
+    }
+    out.add_convex_by_points(pgt, &pts)?;
+  }
+  *m = out;
+  Ok(())
 }
 
 /// the convexes of m0 added to m by their points

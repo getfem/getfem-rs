@@ -1,0 +1,112 @@
+name: Windows Wheels
+
+on:
+  # manual only until the first successful run
+  workflow_dispatch:
+
+env:
+  MUMPS_VERSION: 5.9.2
+  ARPACK_VERSION: 3.9.1
+
+jobs:
+  build:
+    # MinGW-w64 gcc and gfortran (MSYS2 UCRT64), Rust's GNU target
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      DEPS: /c/deps
+
+    steps:
+    - name: Install MSYS2 with gcc, gfortran, OpenBLAS
+      uses: msys2/setup-msys2@v2
+      with:
+        msystem: UCRT64
+        path-type: inherit
+        install: >-
+          make tar
+          mingw-w64-ucrt-x86_64-gcc
+          mingw-w64-ucrt-x86_64-gcc-fortran
+          mingw-w64-ucrt-x86_64-openblas
+          mingw-w64-ucrt-x86_64-cmake
+
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: |
+          3.14
+          3.12
+
+    - name: Set up Rust's GNU target, maturin and delvewheel
+      run: |
+        rustup target add x86_64-pc-windows-gnu
+        py -3.12 -m venv "$RUNNER_TEMP/venv"
+        "$RUNNER_TEMP/venv/Scripts/python" -m pip install maturin delvewheel
+        echo "$(cygpath -w "$RUNNER_TEMP/venv/Scripts")" >> "$GITHUB_PATH"
+
+    - name: Build MUMPS
+      # as on Linux; a DLL with its import library
+      run: |
+        curl -sSfL --retry 5 -O https://mumps-solver.org/MUMPS_${MUMPS_VERSION}.tar.gz
+        tar xzf MUMPS_${MUMPS_VERSION}.tar.gz
+        cd MUMPS_${MUMPS_VERSION}
+        sed -e 's/^CC .*/CC      = gcc/' \
+            -e 's/^FC .*/FC      = gfortran/' \
+            -e 's/^FL .*/FL      = gfortran/' \
+            -e 's/^LAPACK = .*/LAPACK = -lopenblas/' \
+            -e 's/^LIBBLAS = .*/LIBBLAS = -lopenblas/' \
+            -e 's/^OPTF .*/OPTF    = -O2 -fallow-argument-mismatch/' \
+            -e 's/^OPTC .*/OPTC    = -O2 -I./' \
+            -e 's/^OPTL .*/OPTL    = -O2/' \
+            Make.inc/Makefile.inc.generic.SEQ > Makefile.inc
+        make -j$(nproc) d
+        mkdir -p "$DEPS/lib" "$DEPS/bin"
+        gfortran -shared -o "$DEPS/bin/libdmumps_seq.dll" \
+          -Wl,--out-implib,"$DEPS/lib/libdmumps_seq.dll.a" \
+          -Wl,--whole-archive lib/libdmumps.a lib/libmumps_common.a lib/libpord.a lib/libmpiseq.a \
+          -Wl,--no-whole-archive -lopenblas
+
+    - name: Build ARPACK-ng
+      run: |
+        curl -sSfL --retry 5 -o arpack-ng.tar.gz https://github.com/opencollab/arpack-ng/archive/refs/tags/${ARPACK_VERSION}.tar.gz
+        tar xzf arpack-ng.tar.gz
+        cd arpack-ng-${ARPACK_VERSION}
+        cmake -B build -G "MSYS Makefiles" \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$DEPS")" \
+          -DBUILD_SHARED_LIBS=ON \
+          -DICB=ON \
+          -DBLA_VENDOR=OpenBLAS
+        cmake --build build --parallel $(nproc)
+        cmake --install build
+
+    - name: Checkout getfem-rs
+      uses: actions/checkout@v7
+
+    - name: Build wheel
+      # pyo3 links python3.dll by raw-dylib: no import library needed
+      # delvewheel bundles the DLLs (ours and MinGW's runtime)
+      run: |
+        export RUSTFLAGS="-L native=$(cygpath -m "$DEPS/lib")"
+        cd crates/getfem-python
+        maturin build --release --target x86_64-pc-windows-gnu \
+          -i "$(py -3.12 -c 'import sys; print(sys.executable)')" \
+          -o "$RUNNER_TEMP/dist"
+        delvewheel repair \
+          --add-path "$(cygpath -w "$DEPS/bin");$(cygpath -w /ucrt64/bin)" \
+          -w "$(cygpath -w "$RUNNER_TEMP/wheelhouse")" "$RUNNER_TEMP"/dist/*.whl
+
+    - name: Test wheel
+      # built with 3.12, tested with a newer Python: checks the abi3 claim
+      run: |
+        py -3.14 -m venv "$RUNNER_TEMP/test"
+        "$RUNNER_TEMP/test/Scripts/python" -m pip install "$RUNNER_TEMP"/wheelhouse/*.whl
+        cd "$RUNNER_TEMP"
+        "$RUNNER_TEMP/test/Scripts/python" "$GITHUB_WORKSPACE/crates/getfem-python/examples/cantilever.py"
+
+    - name: Upload wheel as artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: getfem-rs-win_amd64-whl
+        path: ${{ runner.temp }}/wheelhouse/*.whl

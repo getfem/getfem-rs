@@ -1292,7 +1292,6 @@ fn approx_for(cvs: &PCvs, degree: usize) -> Result<PIntegration> {
     )))
   } else if *basic == *cs::pyramid_qk_structure(1)? {
     // the cube-to-pyramid map adds a factor 4 (1-z)^2: degree + 2 on the cube
-    // (GetFEM uses degree, not even exact for constants at degree 1)
     integ_descriptor(&format!(
       "IM_PYRAMID(IM_GAUSS_PARALLELEPIPED(3,{}))",
       degree + 2

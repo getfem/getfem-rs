@@ -83,10 +83,11 @@ struct Invariants {
 }
 
 impl Invariants {
-  fn new(c: Vec<f64>, n: usize) -> OpResult<Self> {
+  /// singular C: i3 0, cinv inf/NaN (a non-finite residual)
+  fn new(c: Vec<f64>, n: usize) -> Self {
     let mut cinv = c.clone();
-    let i3 = lu_inverse(&mut cinv, n).map_err(|_| "Non invertible matrix".to_string())?;
-    Ok(Invariants { c, n, cinv, i3 })
+    let i3 = lu_inverse(&mut cinv, n);
+    Invariants { c, n, cinv, i3 }
   }
 
   fn i1(&self) -> f64 {
@@ -257,7 +258,7 @@ impl Law {
           return Ok(1e200);
         }
         dim3("Mooney Rivlin", n)?;
-        let ci = Invariants::new(cauchy_green(e, n), n)?;
+        let ci = Invariants::new(cauchy_green(e, n), n);
         let mut k = 0;
         let mut w = p[k] * (ci.j1() - 3.0);
         k += 1;
@@ -276,7 +277,7 @@ impl Law {
           return Ok(1e200);
         }
         dim3("Neo Hookean", n)?;
-        let ci = Invariants::new(cauchy_green(e, n), n)?;
+        let ci = Invariants::new(cauchy_green(e, n), n);
         let (lambda, mu) = (p[0], p[1]);
         let logi3 = ci.i3.ln();
         let w = mu / 2.0 * (ci.i1() - 3.0 - logi3);
@@ -291,7 +292,7 @@ impl Law {
           return Ok(1e200);
         }
         dim3("Generalized Blatz Ko", n)?;
-        let ci = Invariants::new(cauchy_green(e, n), n)?;
+        let ci = Invariants::new(cauchy_green(e, n), n);
         let (a, b, c, d, nn) = (p[0], p[1], p[2], p[3], p[4]);
         (a * ci.i1() + b * ci.i3.abs().sqrt() + c * ci.i2() / ci.i3 + d).powf(nn)
       }
@@ -336,7 +337,7 @@ impl Law {
         neohookean,
       } => {
         dim3("Mooney Rivlin", n)?;
-        let ci = Invariants::new(cc.clone(), n)?;
+        let ci = Invariants::new(cc.clone(), n);
         let mut k = 0;
         let mut r: Vec<f64> = ci.dj1().iter().map(|x| x * (2.0 * p[k])).collect();
         k += 1;
@@ -353,7 +354,7 @@ impl Law {
       }
       Law::NeoHookean { bonet } => {
         dim3("Neo Hookean", n)?;
-        let ci = Invariants::new(cc.clone(), n)?;
+        let ci = Invariants::new(cc.clone(), n);
         let (lambda, mu) = (p[0], p[1]);
         let mut r: Vec<f64> = ci.di1().iter().map(|x| x * mu).collect();
         let s = if bonet {
@@ -367,7 +368,7 @@ impl Law {
       }
       Law::GeneralizedBlatzKo => {
         dim3("Generalized Blatz Ko", n)?;
-        let ci = Invariants::new(cc.clone(), n)?;
+        let ci = Invariants::new(cc.clone(), n);
         let (a, b, c, d, nn) = (p[0], p[1], p[2], p[3], p[4]);
         let z = a * ci.i1() + b * ci.i3.abs().sqrt() + c * ci.i2() / ci.i3 + d;
         let nz = nn * z.powf(nn - 1.0);
@@ -394,7 +395,7 @@ impl Law {
           add_scaled(&mut r, 1e200, &cc);
         } else {
           let mut ci = cc.clone();
-          let det = lu_inverse(&mut ci, n).map_err(|_| "Non invertible matrix".to_string())?;
+          let det = lu_inverse(&mut ci, n);
           add_scaled(&mut r, 2.0 * c * det - d, &ci);
         }
         r
@@ -423,7 +424,7 @@ impl Law {
         neohookean,
       } => {
         dim3("Mooney Rivlin", n)?;
-        let ci = Invariants::new(cc, n)?;
+        let ci = Invariants::new(cc, n);
         let mut k = 0;
         r = ci.ddj1().iter().map(|x| x * (4.0 * p[k])).collect();
         k += 1;
@@ -443,7 +444,7 @@ impl Law {
       }
       Law::NeoHookean { bonet } => {
         dim3("Neo Hookean", n)?;
-        let ci = Invariants::new(cc, n)?;
+        let ci = Invariants::new(cc, n);
         let (lambda, mu) = (p[0], p[1]);
         let coeff;
         if bonet {
@@ -467,7 +468,7 @@ impl Law {
       }
       Law::GeneralizedBlatzKo => {
         dim3("Generalized Blatz Ko", n)?;
-        let ci = Invariants::new(cc, n)?;
+        let ci = Invariants::new(cc, n);
         let (a, b, c, d, nn) = (p[0], p[1], p[2], p[3], p[4]);
         let (i2, i3) = (ci.i2(), ci.i3);
         let z = a * ci.i1() + b * i3.abs().sqrt() + c * i2 / i3 + d;
@@ -502,7 +503,7 @@ impl Law {
         let c = p[0] / 4.0 - p[1] / 2.0 + p[2];
         let d = p[0] / 2.0 + p[1];
         let mut ci = cc;
-        let det = lu_inverse(&mut ci, n).map_err(|_| "Non invertible matrix".to_string())?;
+        let det = lu_inverse(&mut ci, n);
         let m = |i: usize, j: usize| ci[i + n * j];
         for i in 0..n {
           for j in 0..n {

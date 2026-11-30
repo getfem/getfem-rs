@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-thiserror.workspace = true
 getfem-geom.workspace = true
 getfem-linalg.workspace = true
 getfem-mpi.workspace = true
