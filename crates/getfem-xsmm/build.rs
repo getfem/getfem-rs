@@ -124,7 +124,7 @@ fn main() {
         .args([&inc, &src]),
     );
     let windows = std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows";
-    if true {
+    if windows {
       llp64_fix(&out.join(&src));
     }
     cc::Build::new()
@@ -134,11 +134,15 @@ fn main() {
       .debug(false)
       .warnings(false)
       .compile("xsmm");
-    // no libdl on Windows (MinGW): libxsmm uses the Windows API there
-    for l in ["pthread", "dl", "m"] {
-      if !(windows && l == "dl") {
-        println!("cargo:rustc-link-lib={l}");
-      }
+    // the system libraries of libxsmm; Windows (MinGW): no libdl, advapi32
+    // (its large pages: OpenProcessToken, AdjustTokenPrivileges)
+    let libs: &[&str] = if windows {
+      &["pthread", "m", "advapi32"]
+    } else {
+      &["pthread", "dl", "m"]
+    };
+    for l in libs {
+      println!("cargo:rustc-link-lib={l}");
     }
     println!("cargo::rustc-cfg=xsmm");
   }

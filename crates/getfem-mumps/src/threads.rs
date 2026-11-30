@@ -3,30 +3,140 @@
 //! 1 by default, as GetFEM's GETFEM_FORCE_SINGLE_THREAD_BLAS. GetFEM-rs has
 //! no BLAS of its own: the BLAS is MUMPS', the library of dgemm_.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, c_int, c_void};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock};
 
 use getfem_linalg::{Error, Result};
 
-unsafe extern "C" {
-  fn dlopen(file: *const c_char, mode: c_int) -> *mut c_void;
-  fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-  fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+// The loader: the library defining a symbol, its symbols, a symbol of any
+// loaded library. Unix: dlfcn; Windows: the modules of the process.
+#[cfg(unix)]
+mod os {
+  use std::ffi::{CStr, c_char, c_int, c_void};
+
+  unsafe extern "C" {
+    fn dlopen(file: *const c_char, mode: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+  }
+
+  #[repr(C)]
+  struct DlInfo {
+    fname: *const c_char,
+    fbase: *mut c_void,
+    sname: *const c_char,
+    saddr: *mut c_void,
+  }
+
+  const RTLD_LAZY: c_int = 1;
+  #[cfg(target_os = "macos")]
+  const RTLD_NOLOAD: c_int = 0x10;
+  #[cfg(not(target_os = "macos"))]
+  const RTLD_NOLOAD: c_int = 4;
+  #[cfg(target_os = "macos")]
+  const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+  #[cfg(not(target_os = "macos"))]
+  const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
+
+  /// symbol of lib (and its dependencies)
+  pub fn sym(lib: *mut c_void, s: &CStr) -> *mut c_void {
+    // SAFETY: dlsym with a handle from dlopen or RTLD_DEFAULT
+    unsafe { dlsym(lib, s.as_ptr()) }
+  }
+
+  /// symbol of any loaded library
+  pub fn global(s: &CStr) -> *mut c_void {
+    sym(RTLD_DEFAULT, s)
+  }
+
+  /// the library defining s: its handle (null if not reopened) and path
+  pub fn library_of(s: &CStr) -> Option<(*mut c_void, String)> {
+    let p = global(s);
+    if p.is_null() {
+      return None;
+    }
+    let mut info = DlInfo {
+      fname: std::ptr::null(),
+      fbase: std::ptr::null_mut(),
+      sname: std::ptr::null(),
+      saddr: std::ptr::null_mut(),
+    };
+    // SAFETY: dladdr of a loaded symbol; fname, if set, a C string of the
+    // loader; dlopen with RTLD_NOLOAD only returns the loaded library
+    unsafe {
+      if dladdr(p, &mut info) == 0 || info.fname.is_null() {
+        return None;
+      }
+      let path = CStr::from_ptr(info.fname).to_string_lossy().into_owned();
+      Some((dlopen(info.fname, RTLD_LAZY | RTLD_NOLOAD), path))
+    }
+  }
 }
 
-#[repr(C)]
-struct DlInfo {
-  fname: *const c_char,
-  fbase: *mut c_void,
-  sname: *const c_char,
-  saddr: *mut c_void,
-}
+#[cfg(windows)]
+mod os {
+  use std::ffi::{CStr, c_char, c_void};
 
-// glibc
-const RTLD_LAZY: c_int = 1;
-const RTLD_NOLOAD: c_int = 4;
+  unsafe extern "system" {
+    fn GetCurrentProcess() -> *mut c_void;
+    fn K32EnumProcessModules(
+      process: *mut c_void,
+      modules: *mut *mut c_void,
+      cb: u32,
+      needed: *mut u32,
+    ) -> i32;
+    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn GetModuleFileNameW(module: *mut c_void, name: *mut u16, size: u32) -> u32;
+  }
+
+  /// the modules (exe, DLLs) of the process
+  fn modules() -> Vec<*mut c_void> {
+    let mut m: Vec<*mut c_void> = vec![std::ptr::null_mut(); 256];
+    loop {
+      let (cb, mut needed) = ((m.len() * size_of::<*mut c_void>()) as u32, 0u32);
+      // SAFETY: m has room for cb bytes; the pseudo handle of this process
+      let ok =
+        unsafe { K32EnumProcessModules(GetCurrentProcess(), m.as_mut_ptr(), cb, &mut needed) };
+      if ok == 0 {
+        return vec![];
+      }
+      if needed <= cb {
+        m.truncate(needed as usize / size_of::<*mut c_void>());
+        return m;
+      }
+      m.resize(
+        needed as usize / size_of::<*mut c_void>() + 16,
+        std::ptr::null_mut(),
+      );
+    }
+  }
+
+  /// symbol of lib
+  pub fn sym(lib: *mut c_void, s: &CStr) -> *mut c_void {
+    // SAFETY: GetProcAddress of a loaded module
+    unsafe { GetProcAddress(lib, s.as_ptr()) }
+  }
+
+  /// symbol of any loaded module
+  pub fn global(s: &CStr) -> *mut c_void {
+    let p = modules()
+      .into_iter()
+      .map(|m| sym(m, s))
+      .find(|p| !p.is_null());
+    p.unwrap_or(std::ptr::null_mut())
+  }
+
+  /// the module exporting s: its handle and path
+  pub fn library_of(s: &CStr) -> Option<(*mut c_void, String)> {
+    let m = modules().into_iter().find(|&m| !sym(m, s).is_null())?;
+    let mut name = vec![0u16; 32768];
+    // SAFETY: name has room for its length in u16
+    let n = unsafe { GetModuleFileNameW(m, name.as_mut_ptr(), name.len() as u32) };
+    Some((m, String::from_utf16_lossy(&name[..n as usize])))
+  }
+}
 
 static NUM_THREADS: AtomicUsize = AtomicUsize::new(1);
 
@@ -97,40 +207,14 @@ struct Controls {
   omp_set: Option<SetFn>,
 }
 
-/// symbol of handle (and its dependencies), or of the global scope (null)
-fn sym(handle: *mut c_void, s: &CStr) -> *mut c_void {
-  // SAFETY: dlsym with a handle from dlopen or null (RTLD_DEFAULT)
-  unsafe { dlsym(handle, s.as_ptr()) }
-}
-
 fn controls() -> &'static Controls {
   static C: OnceLock<Controls> = OnceLock::new();
   C.get_or_init(|| {
     let mut c = Controls::default();
-    let dgemm = sym(std::ptr::null_mut(), c"dgemm_");
-    if dgemm.is_null() {
+    let Some((lib, path)) = os::library_of(c"dgemm_") else {
       return c;
-    }
-    let mut info = DlInfo {
-      fname: std::ptr::null(),
-      fbase: std::ptr::null_mut(),
-      sname: std::ptr::null(),
-      saddr: std::ptr::null_mut(),
     };
-    // SAFETY: dladdr of a loaded symbol; fname, if set, a C string of the
-    // loader; dlopen with RTLD_NOLOAD only returns the loaded library
-    let lib = unsafe {
-      if dladdr(dgemm, &mut info) == 0 || info.fname.is_null() {
-        return c;
-      }
-      dlopen(info.fname, RTLD_LAZY | RTLD_NOLOAD)
-    };
-    // SAFETY: as above
-    c.path = Some(
-      unsafe { CStr::from_ptr(info.fname) }
-        .to_string_lossy()
-        .into_owned(),
-    );
+    c.path = Some(path);
     if lib.is_null() {
       return c;
     }
@@ -149,7 +233,7 @@ fn controls() -> &'static Controls {
       ("MKL", c"MKL_Set_Num_Threads", c"MKL_Get_Max_Threads"),
     ];
     for (name, set, get) in known {
-      let (s, g) = (sym(lib, set), sym(lib, get));
+      let (s, g) = (os::sym(lib, set), os::sym(lib, get));
       if !s.is_null() && !g.is_null() {
         // SAFETY: the C signatures of these libraries: void f(int), int f()
         unsafe {
@@ -160,12 +244,12 @@ fn controls() -> &'static Controls {
         break;
       }
     }
-    let p = sym(lib, c"openblas_get_parallel");
+    let p = os::sym(lib, c"openblas_get_parallel");
     if c.name == Some("OpenBLAS") && !p.is_null() {
       // SAFETY: int openblas_get_parallel(void)
       c.parallel = Some(unsafe { std::mem::transmute::<*mut c_void, GetFn>(p) });
     }
-    let o = sym(std::ptr::null_mut(), c"omp_set_num_threads");
+    let o = os::global(c"omp_set_num_threads");
     if !o.is_null() {
       // SAFETY: void omp_set_num_threads(int)
       c.omp_set = Some(unsafe { std::mem::transmute::<*mut c_void, SetFn>(o) });
