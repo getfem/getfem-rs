@@ -19,12 +19,15 @@ fn run(cmd: &mut Command) -> String {
   String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+// the file on stdin: sha256sum prefixes its line with \ for a name with \
 fn sha256_ok(f: &Path) -> bool {
-  f.exists()
-    && run(Command::new("sha256sum").arg(f))
-      .split_whitespace()
-      .next()
-      == Some(SHA256)
+  let Ok(file) = std::fs::File::open(f) else {
+    return false;
+  };
+  run(Command::new("sha256sum").stdin(file))
+    .split_whitespace()
+    .next()
+    == Some(SHA256)
 }
 
 fn tarball(out: &Path) -> PathBuf {
@@ -67,10 +70,13 @@ fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let t = tarball(&out);
     let (inc, src) = (format!("{XSMM}/include"), format!("{XSMM}/src"));
+    // run in the tarball's folder: GNU tar reads D:\... as host:file
+    let dir = t.parent().filter(|d| !d.as_os_str().is_empty());
     run(
       Command::new("tar")
+        .current_dir(dir.unwrap_or(Path::new(".")))
         .arg("xzf")
-        .arg(&t)
+        .arg(t.file_name().unwrap())
         .arg("-C")
         .arg(&out)
         .args([&inc, &src]),
@@ -82,8 +88,12 @@ fn main() {
       .debug(false)
       .warnings(false)
       .compile("xsmm");
+    // no libdl on Windows (MinGW): libxsmm uses the Windows API there
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows";
     for l in ["pthread", "dl", "m"] {
-      println!("cargo:rustc-link-lib={l}");
+      if !(windows && l == "dl") {
+        println!("cargo:rustc-link-lib={l}");
+      }
     }
     println!("cargo::rustc-cfg=xsmm");
   }

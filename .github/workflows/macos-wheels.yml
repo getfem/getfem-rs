@@ -79,11 +79,11 @@ jobs:
       uses: actions/checkout@v7
 
     - name: Build wheel
-      # delocate bundles the libraries (maturin's repair is Linux only)
+      # delocate bundles the libraries (maturin cannot find gfortran's @rpath ones)
       run: |
         export RUSTFLAGS="-L native=$DEPS/lib -L native=$OPENBLAS/lib"
         cd crates/getfem-python
-        maturin build --release -i python3.12 -o "$RUNNER_TEMP/dist"
+        maturin build --release --auditwheel skip -i python3.12 -o "$RUNNER_TEMP/dist"
         delocate-wheel -v -w "$RUNNER_TEMP/wheelhouse" "$RUNNER_TEMP"/dist/*.whl
 
     - name: Test wheel

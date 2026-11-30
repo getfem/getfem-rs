@@ -10,7 +10,6 @@ license = "LGPL-3.0-or-later"
 
 [workspace.dependencies]
 cc = "1"
-tracing = "0.1"
 getfem-geom = { path = "crates/getfem-geom" }
 getfem-fem = { path = "crates/getfem-fem" }
 getfem-gwfl = { path = "crates/getfem-gwfl" }
