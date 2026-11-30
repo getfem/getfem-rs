@@ -77,6 +77,7 @@ jobs:
           --auditwheel repair \
           -i /opt/python/cp312-cp312/bin/python \
           -o /opt/wheelhouse
+        echo "GF_VERSION=$(basename /opt/wheelhouse/*.whl | cut -d- -f2)" >> "$GITHUB_ENV"
 
     - name: Test wheel
       # built with 3.12, tested with a newer Python: checks the abi3 claim
@@ -89,5 +90,5 @@ jobs:
     - name: Upload wheel as artifact
       uses: actions/upload-artifact@v7
       with:
-        name: getfem-rs-manylinux_2_28_x86_64-whl
+        name: getfem-rs-${{ env.GF_VERSION }}-manylinux_2_28_x86_64-whl
         path: /opt/wheelhouse/*.whl

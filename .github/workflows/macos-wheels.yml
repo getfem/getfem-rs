@@ -85,6 +85,7 @@ jobs:
         cd crates/getfem-python
         maturin build --release --auditwheel skip -i python3.12 -o "$RUNNER_TEMP/dist"
         delocate-wheel -v -w "$RUNNER_TEMP/wheelhouse" "$RUNNER_TEMP"/dist/*.whl
+        echo "GF_VERSION=$(basename "$RUNNER_TEMP"/wheelhouse/*.whl | cut -d- -f2)" >> "$GITHUB_ENV"
 
     - name: Test wheel
       # built with 3.12, tested with a newer Python: checks the abi3 claim
@@ -97,5 +98,5 @@ jobs:
     - name: Upload wheel as artifact
       uses: actions/upload-artifact@v7
       with:
-        name: getfem-rs-macosx_arm64-whl
+        name: getfem-rs-${{ env.GF_VERSION }}-macosx_arm64-whl
         path: ${{ runner.temp }}/wheelhouse/*.whl

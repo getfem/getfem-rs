@@ -96,6 +96,7 @@ jobs:
         delvewheel repair \
           --add-path "$(cygpath -w "$DEPS/bin");$(cygpath -w /ucrt64/bin)" \
           -w "$(cygpath -w "$RUNNER_TEMP/wheelhouse")" "$RUNNER_TEMP"/dist/*.whl
+        echo "GF_VERSION=$(basename "$RUNNER_TEMP"/wheelhouse/*.whl | cut -d- -f2)" >> "$GITHUB_ENV"
 
     - name: Test wheel
       # built with 3.12, tested with a newer Python: checks the abi3 claim
@@ -108,5 +109,5 @@ jobs:
     - name: Upload wheel as artifact
       uses: actions/upload-artifact@v7
       with:
-        name: getfem-rs-win_amd64-whl
+        name: getfem-rs-${{ env.GF_VERSION }}-win_amd64-whl
         path: ${{ runner.temp }}/wheelhouse/*.whl

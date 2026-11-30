@@ -20,14 +20,56 @@ fn run(cmd: &mut Command) -> String {
 }
 
 // the file on stdin: sha256sum prefixes its line with \ for a name with \
-fn sha256_ok(f: &Path) -> bool {
-  let Ok(file) = std::fs::File::open(f) else {
-    return false;
-  };
+fn sha256(f: &Path) -> Option<String> {
+  let file = std::fs::File::open(f).ok()?;
   run(Command::new("sha256sum").stdin(file))
     .split_whitespace()
     .next()
-    == Some(SHA256)
+    .map(str::to_owned)
+}
+
+fn sha256_ok(f: &Path) -> bool {
+  sha256(f).as_deref() == Some(SHA256)
+}
+
+// HACK, to remove with the first libxsmm release after 2.1.0: on Windows,
+// 2.1.0's PowerPC generator does not compile (it assumes a 64-bit long);
+// its files from the fix 5fdf801e9c (PR #1114) replace the released ones.
+// No offline support.
+const LLP64_FIX: &str = "5fdf801e9c2bf91a929018ade31ebf1c24235f0a";
+const LLP64_FILES: [(&str, &str); 4] = [
+  (
+    "generator_gemm_mma_microkernel.c",
+    "18fc8eac894115c7122a0ab19a84b073eae9f534b8d74db91ec1d2e7f5d307c7",
+  ),
+  (
+    "generator_ppc64le_instructions.c",
+    "17e7edcce20857c2659026d04911eeaf7aca4a5191ddbe3975fdabdf378f7528",
+  ),
+  (
+    "generator_ppc64le_instructions.h",
+    "136d58f981a7333f372aea79d6f648800c79134b1de0d4fd14b23fc23924af3c",
+  ),
+  (
+    "generator_ppc64le_reference.c",
+    "5a8ff7d0969d7220c28d6db3e02f9a91379c03d7f9f92928516cf3dd141be419",
+  ),
+];
+
+fn llp64_fix(src: &Path) {
+  for (f, sum) in LLP64_FILES {
+    let url = format!("https://raw.githubusercontent.com/libxsmm/libxsmm/{LLP64_FIX}/src/{f}");
+    run(
+      Command::new("curl")
+        .args(["-sSfL", "-o"])
+        .arg(src.join(f))
+        .arg(&url),
+    );
+    assert!(
+      sha256(&src.join(f)).as_deref() == Some(sum),
+      "{url}: sha256 is not {sum}"
+    );
+  }
 }
 
 fn tarball(out: &Path) -> PathBuf {
@@ -81,6 +123,10 @@ fn main() {
         .arg(&out)
         .args([&inc, &src]),
     );
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows";
+    if true {
+      llp64_fix(&out.join(&src));
+    }
     cc::Build::new()
       .file("libxsmm.c")
       .include(out.join(&inc))
@@ -89,7 +135,6 @@ fn main() {
       .warnings(false)
       .compile("xsmm");
     // no libdl on Windows (MinGW): libxsmm uses the Windows API there
-    let windows = std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows";
     for l in ["pthread", "dl", "m"] {
       if !(windows && l == "dl") {
         println!("cargo:rustc-link-lib={l}");
