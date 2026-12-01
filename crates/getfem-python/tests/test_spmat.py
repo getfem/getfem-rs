@@ -167,6 +167,33 @@ def test_add_transpose():
     gf.Spmat("add", A)
 
 
+
+def test_mult_tmult():
+  # M V and M^T V: the tangent view (non-symmetric), a sub-block, a transpose
+  m, mf, mim = unit_square()
+  md = gf.Model()
+  md.add_fem_variable("u", mf)
+  md.add_linear_term(mim, "Grad(u).Grad(Test_u)+u*Test_u+Grad(u)(1)*Test_u")
+  md.assembly()
+  K = md.tangent_matrix()
+  Kd = dense(K)
+  n = mf.nb_dof()
+  v = np.sin(np.arange(n))
+  assert np.allclose(K.mult(v), Kd @ v, rtol=0, atol=1e-14)
+  assert np.allclose(K.tmult(v), Kd.T @ v, rtol=0, atol=1e-14)
+  assert not np.allclose(K.mult(v), K.tmult(v))
+  I, J = [0, 3, 7], [1, 2, 5, 8, 9]
+  C = gf.Spmat("copy", K, I, J)
+  w = [1., -2., 0.5, 3., 4.] # a list
+  assert np.allclose(C.mult(w), Kd[np.ix_(I, J)] @ w, rtol=0, atol=1e-14)
+  assert np.allclose(C.tmult([1, 2, 3]), Kd[np.ix_(I, J)].T @ [1, 2, 3], rtol=0, atol=1e-14)
+  T = gf.Spmat("transpose", C)
+  assert np.allclose(T.mult([1, 2, 3]), C.tmult([1, 2, 3]), rtol=0, atol=1e-15)
+  with pytest.raises(ValueError, match="mult: V has 3 entries, the matrix 5 columns"):
+    C.mult([1, 2, 3])
+  with pytest.raises(ValueError, match="tmult: V has 5 entries, the matrix 3 rows"):
+    C.tmult(w)
+
 def test_linsolve_mumps():
   m, mf, mim = unit_square()
   md = gf.Model()

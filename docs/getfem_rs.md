@@ -502,6 +502,7 @@ algebra: no `K.add(I, J, V)`, `K.transpose()`, `full`, `to_csc`):
 | `gf.Spmat("diag", D)` | the diagonal matrix of the vector D |
 | `size()` | (rows, cols) |
 | `nnz()` | stored entries |
+| `mult(V)`, `tmult(V)` | M V, M^T V (1-D array; V an array or list of ncols, nrows entries). Under MPI an assembled matrix is the rank's part, so is the product: sum it over the ranks (mpi4py `Allreduce`) |
 | `assign(i, j, v)` | one entry (ints, not arrays); read-only on a tangent view |
 | `csc_ind()` | `(JC, IR)` column pointers (n+1) and row indices |
 | `csc_val()` | values in csc_ind order |

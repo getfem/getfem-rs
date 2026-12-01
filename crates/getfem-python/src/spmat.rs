@@ -5,7 +5,7 @@
 use std::sync::RwLock;
 
 use getfem::linalg::{ColMatrix, Csr, SparseMatrix};
-use numpy::{PyArray1, PyArrayMethods};
+use numpy::{AllowTypeChange, PyArray1, PyArrayLike1, PyArrayMethods};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 
@@ -34,6 +34,15 @@ impl Spmat {
 }
 
 /// a CSR matrix by columns
+fn check_len(f: &str, n: usize, m: usize, what: &str) -> PyResult<()> {
+  if n == m {
+    return Ok(());
+  }
+  Err(PyValueError::new_err(format!(
+    "{f}: V has {n} entries, the matrix {m} {what}"
+  )))
+}
+
 pub(crate) fn from_csr(a: &Csr<f64>) -> ColMatrix<f64> {
   let mut k = ColMatrix::new(a.nrows, a.ncols);
   for i in 0..a.nrows {
@@ -219,12 +228,40 @@ impl Spmat {
     self.with(py, |k| (k.nrows(), k.ncols()))
   }
 
+  /// M V, matrix-vector product
+  fn mult<'py>(
+    &self,
+    py: Python<'py>,
+    v: PyArrayLike1<'py, f64, AllowTypeChange>,
+  ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let v = v.as_array().to_vec();
+    let y = self.with(py, |k| {
+      check_len("mult", v.len(), k.ncols, "columns")?;
+      Ok::<_, PyErr>(k.mult(&v))
+    })?;
+    Ok(PyArray1::from_vec(py, y))
+  }
+
+  /// M^T V, transpose matrix-vector product
+  fn tmult<'py>(
+    &self,
+    py: Python<'py>,
+    v: PyArrayLike1<'py, f64, AllowTypeChange>,
+  ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let v = v.as_array().to_vec();
+    let y = self.with(py, |k| {
+      check_len("tmult", v.len(), k.nrows, "rows")?;
+      Ok::<_, PyErr>(k.tmult(&v))
+    })?;
+    Ok(PyArray1::from_vec(py, y))
+  }
+
   /// the number of stored entries
   fn nnz(&self, py: Python<'_>) -> usize {
     self.with(py, SparseMatrix::nnz)
   }
 
-  /// a_ij = v (GetFEM's assign, one entry); not on a tangent view
+  /// a_ij = v, not on a tangent view
   fn assign(&self, i: usize, j: usize, v: f64) -> PyResult<()> {
     let Inner::Own(k) = &self.0 else {
       return Err(PyValueError::new_err(

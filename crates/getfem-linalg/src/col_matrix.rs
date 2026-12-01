@@ -144,6 +144,17 @@ impl<T: Scalar> ColMatrix<T> {
     y
   }
 
+  /// y = A^T x
+  pub fn tmult(&self, x: &[T]) -> Vec<T> {
+    let mut y = vec![T::zero(); self.ncols];
+    for (yj, c) in y.iter_mut().zip(&self.cols) {
+      for &(i, v) in c {
+        *yj += v * x[i];
+      }
+    }
+    y
+  }
+
   /// the same matrix by rows (columns sorted in each row)
   pub fn to_csr(&self) -> Csr<T> {
     let mut ptr = vec![0usize; self.nrows + 1];

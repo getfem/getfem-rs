@@ -84,6 +84,14 @@ fn elem_matrices_as_dense() {
     let yd: f64 = (0..nc).map(|j| dense[i][j] * x[j]).sum();
     assert!((y[i] - yd).abs() < 1e-12 && (yb[i] - 2.0 * yd).abs() < 1e-12);
   }
+  // A^T z
+  let z: Vec<f64> = (0..nr).map(|i| 2.0 - i as f64).collect();
+  let w = a.tmult(&z);
+  assert_eq!(w.len(), nc);
+  for (j, wj) in w.iter().enumerate() {
+    let wd: f64 = (0..nr).map(|i| dense[i][j] * z[i]).sum();
+    assert!((wj - wd).abs() < 1e-12);
+  }
   a.add_entry(0, 0, 1.0);
   assert!((a.get(0, 0) - dense[0][0] - 1.0).abs() < 1e-14);
 }
