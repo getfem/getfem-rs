@@ -23,10 +23,10 @@ and goes beyond the original in speed and correctness:
   error, Newton reports which of its phases converged.
 
 The tests check results against exact solutions and invariances. The
-tests against GetFEM's own results (reference data of GetFEM ac60e6ed) are
-the crate `getfem-tests`: in the repository, and in a separate archive
-`getfem-rs-tests-0.9.1.tar.gz` that unpacks into this tree. Where GetFEM
-has a defect, GetFEM-rs does not reproduce it.
+tests against GetFEM's own results (reference data of GetFEM 5.6) are
+the crate `getfem-tests`, in a separate archive attached to each release
+(`getfem-rs-tests-<version>.tar.gz`) that unpacks into this tree. Where
+GetFEM has a defect, GetFEM-rs does not reproduce it.
 
 ## Contents
 

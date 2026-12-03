@@ -3870,16 +3870,18 @@ struct PtField {
 
 /// Where an assembly goes: entries (scalars, vectors), element matrices
 /// m[t1 + na*t2] on the test DOFs ra (rows), rb (columns).
-/// Sup norm of an element matrix, NaN if an entry is not finite: such a
-/// matrix is added whole (no entry dropped as small, not skipped as zero)
+/// Sup norm of an element matrix, NaN with an inf entry or with NaN entries
+/// in an otherwise zero matrix: such a matrix is added whole (no entry
+/// dropped as small, not skipped as zero); other NaN entries pass the filter
+/// of small entries
 fn elem_ninf(m: &[f64]) -> f64 {
-  m.iter().fold(0.0, |a: f64, v| {
-    if a.is_nan() || !v.is_finite() {
-      f64::NAN
-    } else {
-      a.max(v.abs())
-    }
-  })
+  // max ignores NaN (one pass as before): only a zero max needs a scan
+  let a = m.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+  if !a.is_finite() || (a == 0.0 && m.iter().any(|v| v.is_nan())) {
+    f64::NAN
+  } else {
+    a
+  }
 }
 
 trait AssemblyTarget {
