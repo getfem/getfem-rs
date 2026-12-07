@@ -274,6 +274,12 @@ pub fn blas_info() -> BlasInfo {
   }
 }
 
+/// the file of the loaded library defining symbol s; None: not found among
+/// the loaded shared libraries (linked statically)
+pub(crate) fn library_path(s: &CStr) -> Option<String> {
+  os::library_of(s).map(|(_, path)| path)
+}
+
 /// num_threads() to the BLAS and OpenMP, before each MUMPS call; with more
 /// than one thread, a warning (once) if they cannot follow
 pub(crate) fn apply() {

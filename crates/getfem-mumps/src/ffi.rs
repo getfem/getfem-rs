@@ -100,6 +100,28 @@ pub struct DMUMPS_STRUC_C {
   pub instance_number: MumpsInt,
 }
 
+/// DMUMPS_STRUC_C with room behind it: a MUMPS of another layout (another
+/// version, 64-bit integers) writes into this allocation at JOB = -1, so
+/// the version check after it is safe
+#[repr(C)]
+pub struct Struc {
+  pub c: DMUMPS_STRUC_C,
+  room: [u8; 16384],
+}
+
+impl std::ops::Deref for Struc {
+  type Target = DMUMPS_STRUC_C;
+  fn deref(&self) -> &DMUMPS_STRUC_C {
+    &self.c
+  }
+}
+
+impl std::ops::DerefMut for Struc {
+  fn deref_mut(&mut self) -> &mut DMUMPS_STRUC_C {
+    &mut self.c
+  }
+}
+
 unsafe extern "C" {
   pub fn dmumps_c(p: *mut DMUMPS_STRUC_C);
 }

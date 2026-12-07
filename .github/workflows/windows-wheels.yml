@@ -61,7 +61,8 @@ jobs:
             -e 's/^OPTL .*/OPTL    = -O2/' \
             Make.inc/Makefile.inc.generic.SEQ > Makefile.inc
         make -j$(nproc) d
-        mkdir -p "$DEPS/lib" "$DEPS/bin"
+        mkdir -p "$DEPS/lib" "$DEPS/bin" "$DEPS/include"
+        cp include/*.h libseq/mpi.h "$DEPS/include/"
         gfortran -shared -o "$DEPS/bin/libdmumps_seq.dll" \
           -Wl,--out-implib,"$DEPS/lib/libdmumps_seq.dll.a" \
           -Wl,--whole-archive lib/libdmumps.a lib/libmumps_common.a lib/libpord.a lib/libmpiseq.a \
@@ -89,6 +90,9 @@ jobs:
       # delvewheel bundles the DLLs (ours and MinGW's runtime)
       run: |
         export RUSTFLAGS="-L native=$(cygpath -m "$DEPS/lib")"
+        # the build-time check of MUMPS: its import library, its DLL, its headers
+        export GETFEM_MUMPS_LIB_DIR="$(cygpath -m "$DEPS/lib") $(cygpath -m "$DEPS/bin")"
+        export GETFEM_MUMPS_INCLUDE="$(cygpath -m "$DEPS/include")"
         cd crates/getfem-python
         maturin build --release --target x86_64-pc-windows-gnu \
           -i "$(py -3.12 -c 'import sys; print(sys.executable)')" \

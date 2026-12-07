@@ -43,7 +43,8 @@ jobs:
             -e 's/^OPTL .*/OPTL    = -O2/' \
             Make.inc/Makefile.inc.generic.SEQ > Makefile.inc
         make -j$(nproc) d
-        mkdir -p "$DEPS/lib"
+        mkdir -p "$DEPS/lib" "$DEPS/include"
+        cp include/*.h libseq/mpi.h "$DEPS/include/"
         gfortran -shared -o "$DEPS/lib/libdmumps_seq.so" -Wl,-soname,libdmumps_seq.so \
           -Wl,--whole-archive lib/libdmumps.a lib/libmumps_common.a lib/libpord.a lib/libmpiseq.a \
           -Wl,--no-whole-archive -lopenblas
@@ -71,6 +72,7 @@ jobs:
       # one abi3 wheel for Python >= 3.12; repair bundles the libraries
       run: |
         export LIBRARY_PATH="$DEPS/lib" LD_LIBRARY_PATH="$DEPS/lib"
+        export GETFEM_MUMPS_LIB_DIR="$DEPS/lib" GETFEM_MUMPS_INCLUDE="$DEPS/include"
         cd crates/getfem-python
         maturin build --release \
           --compatibility manylinux_2_28 \

@@ -1,7 +1,59 @@
+// Build-time check of the MUMPS GetFEM-rs links (build.rs compiles, links and
+// runs it): the layout of DMUMPS_STRUC_C (against mumps_abi_layout.txt, the
+// layout ffi.rs is transcribed from), MUMPS' version, and its orderings: each
+// requested on a 10x10 grid Laplacian (PORD stops the process on tiny
+// matrices); a sequential one is available if MUMPS used it (INFOG(7), else
+// it falls back), a parallel one if MUMPS accepts it (INFOG(1) = -38: not
+// built in). One process, also with an MPI MUMPS (no mpirun needed).
 #include <stdio.h>
 #include <stddef.h>
+#include <string.h>
+#include <mpi.h>
 #include <dmumps_c.h>
-int main(void) {
+
+// the analysis with ICNTL(7) = ord, ICNTL(28) = par, ICNTL(29) = tool:
+// INFOG(1), INFOG(7) in used; version: MUMPS' version
+static int analyse(int ord, int par, int tool, int *used, char *version) {
+  static int irn[300], jcn[300];
+  static double a[300];
+  int k = 0;
+  for (int i = 0; i < 10; i++) {
+    for (int j = 0; j < 10; j++) {
+      int p = 10 * i + j + 1;
+      irn[k] = jcn[k] = p, a[k++] = 4;
+      if (j > 0) irn[k] = p, jcn[k] = p - 1, a[k++] = -1;
+      if (i > 0) irn[k] = p, jcn[k] = p - 10, a[k++] = -1;
+    }
+  }
+  DMUMPS_STRUC_C s;
+  memset(&s, 0, sizeof s);
+  s.comm_fortran = -987654; // MPI_COMM_WORLD
+  s.par = 1;
+  s.sym = 2;
+  s.job = -1;
+  dmumps_c(&s);
+  strncpy(version, s.version_number, 31);
+  s.icntl[0] = s.icntl[1] = s.icntl[2] = -1;
+  s.icntl[3] = 0;
+  s.n = 100;
+  s.nnz = k;
+  s.irn = irn;
+  s.jcn = jcn;
+  s.a = a;
+  s.icntl[6] = ord;
+  s.icntl[27] = par;
+  s.icntl[28] = tool;
+  s.job = 1;
+  dmumps_c(&s);
+  int r = s.infog[0];
+  *used = s.infog[6];
+  s.job = -2;
+  dmumps_c(&s);
+  return r;
+}
+
+int main(int argc, char **argv) {
+  MPI_Init(&argc, &argv);
   printf("size %zu\n", sizeof(DMUMPS_STRUC_C));
   printf("sym %zu\n", offsetof(DMUMPS_STRUC_C, sym));
   printf("par %zu\n", offsetof(DMUMPS_STRUC_C, par));
@@ -92,5 +144,19 @@ int main(void) {
   printf("save_prefix %zu\n", offsetof(DMUMPS_STRUC_C, save_prefix));
   printf("metis_options %zu\n", offsetof(DMUMPS_STRUC_C, metis_options));
   printf("instance_number %zu\n", offsetof(DMUMPS_STRUC_C, instance_number));
+  // sequential orderings (ICNTL(7); 1 is the user's), parallel (ICNTL(29))
+  const char *seq[7] = {"AMD", 0, "AMF", "SCOTCH", "PORD", "METIS", "QAMD"};
+  const char *par[3] = {0, "PT-SCOTCH", "ParMETIS"};
+  char version[32] = "";
+  int used;
+  printf("orderings");
+  for (int o = 0; o < 7; o++) {
+    if (seq[o] && analyse(o, 1, 0, &used, version) == 0 && used == o) printf(" %s", seq[o]);
+  }
+  for (int t = 1; t < 3; t++) {
+    if (analyse(7, 2, t, &used, version) == 0) printf(" %s", par[t]);
+  }
+  printf("\nversion %s\n", version);
+  MPI_Finalize();
   return 0;
 }

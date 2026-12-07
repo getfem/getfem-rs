@@ -15,3 +15,6 @@ mpi = ["getfem-mpi/mpi"]
 
 [lints]
 workspace = true
+
+[build-dependencies]
+cc.workspace = true

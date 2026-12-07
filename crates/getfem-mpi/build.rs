@@ -1,12 +1,12 @@
 // With the feature mpi: the C shim (src/shim.c) compiled and linked by the
 // flags of `$MPICC -show` (OpenMPI, MPICH; MPICC default mpicc), and METIS
-// (METIS_DIR: its prefix, if not in the compiler's default paths).
+// (GETFEM_METIS_DIR: its prefix, if not in the compiler's default paths).
 use std::process::Command;
 
 fn main() {
   println!("cargo:rerun-if-changed=src/shim.c");
   println!("cargo:rerun-if-env-changed=MPICC");
-  println!("cargo:rerun-if-env-changed=METIS_DIR");
+  println!("cargo:rerun-if-env-changed=GETFEM_METIS_DIR");
   if std::env::var_os("CARGO_FEATURE_MPI").is_none() {
     return;
   }
@@ -31,7 +31,7 @@ fn main() {
       link.push(format!("cargo:rustc-link-arg={t}"));
     }
   }
-  if let Ok(d) = std::env::var("METIS_DIR") {
+  if let Ok(d) = std::env::var("GETFEM_METIS_DIR") {
     b.include(format!("{d}/include"));
     link.push(format!("cargo:rustc-link-search=native={d}/lib"));
   }

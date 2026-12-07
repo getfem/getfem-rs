@@ -1,7 +1,7 @@
 //! M4 exit: Poisson system solved, factorize once / solve many, singular
 //! matrices reported, misuse reported.
 
-use getfem_linalg::{Coo, Csr, Error, LinearSolver, MatrixKind};
+use getfem_linalg::{Coo, Csr, Error, LinearSolver, MatrixKind, SparseMatrix};
 use getfem_mumps::Mumps;
 
 /// 5-point Laplacian on an m x m grid (Dirichlet), SPD.
@@ -195,4 +195,33 @@ fn instances_in_threads() {
   for h in hs {
     assert!(h.join().unwrap() < 1e-12);
   }
+}
+
+/// The linked MUMPS as the build checked it: 5.9, its file, the build's
+/// orderings, and the one this solve used among them.
+#[test]
+fn library_info_after_a_solve() {
+  let a = laplacian(20);
+  let mut b = vec![1.0; a.nrows()];
+  Mumps::new()
+    .solve_system(&a, MatrixKind::General, &mut b)
+    .unwrap();
+  let info = getfem_mumps::library_info();
+  let at_build = info.orderings_at_build.clone().unwrap_or_default();
+  assert!(
+    info
+      .version
+      .as_deref()
+      .is_some_and(|v| v.starts_with("5.9.")),
+    "{info}"
+  );
+  assert!(!info.orderings.is_empty(), "{info}");
+  // cross-compiled: the build did not run MUMPS
+  if info.orderings_at_build.is_some() {
+    assert!(
+      info.orderings.iter().all(|o| at_build.contains(o)),
+      "{info}"
+    );
+  }
+  assert!(info.to_string().starts_with("MUMPS 5.9."), "{info}");
 }

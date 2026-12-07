@@ -7,19 +7,25 @@ use std::sync::Mutex;
 
 use getfem_linalg::{Error, LinearSolver, MatrixKind, Result, SolverInfo, SparseMatrix};
 mod ffi;
+mod library;
 mod threads;
-use ffi::{DMUMPS_STRUC_C, dmumps_c};
+use ffi::{Struc, dmumps_c};
+pub use library::{LibraryInfo, library_info};
 pub use threads::{BlasInfo, blas_info, num_threads, set_num_threads};
 
 /// Sequential MUMPS is not documented as thread safe: one call at a time.
 static MUMPS_LOCK: Mutex<()> = Mutex::new(());
+
+/// The MUMPS version ffi.rs is transcribed from (32-bit integers); another
+/// one may lay its struct out otherwise
+const MUMPS_VERSION: &str = "5.9.";
 
 /// MUMPS' "use MPI_COMM_WORLD" communicator (ignored by the sequential
 /// stub).
 const USE_COMM_WORLD: i32 = -987654;
 
 pub struct Mumps {
-  s: Box<DMUMPS_STRUC_C>,
+  s: Box<Struc>,
   kind: Option<MatrixKind>,
   n: usize,
   // the struct points into these; kept alive and in place between jobs
@@ -49,9 +55,9 @@ impl Default for Mumps {
 
 impl Mumps {
   pub fn new() -> Self {
-    // Safety: DMUMPS_STRUC_C is plain C data (ints, floats, pointers, chars);
+    // Safety: Struc is plain C data (ints, floats, pointers, chars, bytes);
     // all zero is a valid value, and MUMPS initializes it at job = -1.
-    let s: Box<DMUMPS_STRUC_C> = Box::new(unsafe { std::mem::zeroed() });
+    let s: Box<Struc> = Box::new(unsafe { std::mem::zeroed() });
     Mumps {
       s,
       kind: None,
@@ -133,7 +139,7 @@ impl Mumps {
     }
     threads::apply();
     // Safety: s is initialized (job = -1 first) and points to live buffers.
-    unsafe { dmumps_c(&mut *self.s) };
+    unsafe { dmumps_c(&mut self.s.c) };
     let (i1, i2) = (self.s.infog[0], self.s.infog[1]);
     if i1 >= 0 {
       return Ok(());
@@ -162,6 +168,7 @@ impl Mumps {
     self.dist = getfem_mpi::size() > 1;
     self.s.comm_fortran = getfem_mpi::comm_fortran().unwrap_or(USE_COMM_WORLD);
     self.call(-1)?;
+    check_version(&self.s.version_number)?;
     // silence MUMPS output
     for i in 0..3 {
       self.s.icntl[i] = -1;
@@ -197,6 +204,31 @@ impl Mumps {
       }
     }
     self.call(job)
+  }
+}
+
+/// The linked MUMPS' version (written at JOB = -1) against MUMPS_VERSION
+fn check_version(v: &[std::os::raw::c_char]) -> Result<()> {
+  let b: Vec<u8> = v
+    .iter()
+    .take_while(|&&c| c != 0)
+    .map(|&c| c as u8)
+    .collect();
+  let v = String::from_utf8_lossy(&b);
+  match v.starts_with(MUMPS_VERSION) {
+    true => {
+      library::note_version(&v);
+      Ok(())
+    }
+    false => Err(Error::Solver {
+      solver: "MUMPS",
+      code: 0,
+      msg: format!(
+        "the linked MUMPS is version \"{}\", GetFEM-rs is built for MUMPS 5.9 with 32-bit \
+         integers (another MUMPS library: GETFEM_MUMPS_LIB)",
+        v.trim()
+      ),
+    }),
   }
 }
 
@@ -248,7 +280,11 @@ impl LinearSolver for Mumps {
       false => (self.s.nnz, self.s.nz) = (nnz as i64, nnz as i32),
     }
     self.factorized = false;
-    self.call_growing(1)
+    let r = self.call_growing(1);
+    if r.is_ok() {
+      library::note_analysis(self.s.infog[31], self.s.infog[6]);
+    }
+    r
   }
 
   fn factorize(&mut self, a: &dyn SparseMatrix) -> Result<()> {
@@ -343,5 +379,27 @@ impl LinearSolver for Mumps {
 impl Drop for Mumps {
   fn drop(&mut self) {
     self.terminate();
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::check_version;
+
+  fn chars(s: &str) -> Vec<std::os::raw::c_char> {
+    s.bytes()
+      .map(|b| b as std::os::raw::c_char)
+      .chain([0, 0])
+      .collect()
+  }
+
+  #[test]
+  fn mumps_version_checked() {
+    assert!(check_version(&chars("5.9.0")).is_ok());
+    assert!(check_version(&chars("5.9.2")).is_ok());
+    for v in ["5.8.1", "5.10.0", "", "\u{1}junk"] {
+      let e = check_version(&chars(v)).unwrap_err().to_string();
+      assert!(e.contains("built for MUMPS 5.9"), "{e}");
+    }
   }
 }

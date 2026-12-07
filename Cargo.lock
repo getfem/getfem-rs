@@ -114,6 +114,7 @@ dependencies = [
 name = "getfem-mumps"
 version = "0.9.1"
 dependencies = [
+ "cc",
  "getfem-linalg",
  "getfem-mpi",
 ]

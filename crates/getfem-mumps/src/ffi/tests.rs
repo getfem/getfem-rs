@@ -1,12 +1,13 @@
 //! Field offsets and size of DMUMPS_STRUC_C against the C header
-//! (ffi/layout.txt, from ffi/layout.c: gcc layout.c && ./a.out > layout.txt).
+//! (ffi/mumps_abi_layout.txt: the layout lines of ffi/mumps_abi_check.c's
+//! output, which build.rs checks against the header of the MUMPS it links).
 
 use super::DMUMPS_STRUC_C;
 use std::mem::offset_of;
 
 #[test]
 fn layout_matches_c_header() {
-  let expected: Vec<(String, usize)> = include_str!("layout.txt")
+  let expected: Vec<(String, usize)> = include_str!("mumps_abi_layout.txt")
     .lines()
     .map(|l| {
       let mut w = l.split_whitespace();

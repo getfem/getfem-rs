@@ -15,7 +15,9 @@
 //! the first assembly (the linear terms assembled and kept); min: the
 //! fastest of the following ones; checksum: |residual| + nnz(tangent);
 //! solve: the fastest of two MUMPS solves of the last tangent, as a Newton
-//! iteration does (analysis, factorization, solve; not in bench/model.cc);
+//! iteration does (analysis, factorization, solve; not in bench/model.cc),
+//! ordered by PORD in 2D, METIS in 3D (SCOTCH, else PORD, if this MUMPS has
+//! no METIS; see mumps_ordering);
 //! asm_after: the fastest assembly right after a solve (the BLAS threads of
 //! MUMPS just done). Default: 4 repeats. BENCH_THREADS=t assembles with t
 //! threads, BENCH_MUMPS_THREADS=m solves with m (default 1). BENCH_SCALE=s
@@ -129,6 +131,23 @@ const SPLIT_TERMS: [&str; 5] = [
   "-f.Test_u",
 ];
 
+/// MUMPS' ordering (ICNTL(7)) of the bench's solves, the best on 8 ranks
+/// (i9, Dec 2026): PORD (4) in 2D; METIS (5) in 3D, else SCOTCH (3), else
+/// PORD, by the orderings the build found (MUMPS would fall back to AMF)
+fn mumps_ordering(d: usize) -> (i32, &'static str) {
+  let has = |o: &str| {
+    getfem::mumps::library_info()
+      .orderings_at_build
+      .is_none_or(|v| v.contains(&o))
+  };
+  match d {
+    2 => (4, "PORD"),
+    _ if has("METIS") => (5, "METIS"),
+    _ if has("SCOTCH") => (3, "SCOTCH"),
+    _ => (4, "PORD"),
+  }
+}
+
 /// (dofs, first, min of the others, checksum)
 fn run(
   (_, gt, n, k, fem, im): Case,
@@ -213,6 +232,7 @@ fn run(
   for _ in 0..2 {
     let mut b = md.rhs().to_vec();
     let mut mumps = getfem::mumps::Mumps::new();
+    mumps.set_icntl(7, mumps_ordering(d).0).unwrap();
     sync();
     let t0 = Instant::now();
     mumps
@@ -241,6 +261,11 @@ fn main() {
   getfem::mumps::set_num_threads(mumps_threads).unwrap();
   if master {
     println!("case,dofs,first_s,min_s,checksum,solve_s,asm_after_s");
+    eprintln!(
+      "model bench: MUMPS ordering 2D {}, 3D {}",
+      mumps_ordering(2).1,
+      mumps_ordering(3).1
+    );
   }
   // (case, split, curved)
   let plain = CASES.iter().map(|&c| (c, false, false));

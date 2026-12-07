@@ -51,7 +51,8 @@ jobs:
             -e 's/^OPTL .*/OPTL    = -O2/' \
             Make.inc/Makefile.inc.generic.SEQ > Makefile.inc
         make -j$(sysctl -n hw.ncpu) d
-        mkdir -p "$DEPS/lib"
+        mkdir -p "$DEPS/lib" "$DEPS/include"
+        cp include/*.h libseq/mpi.h "$DEPS/include/"
         gfortran -dynamiclib -o "$DEPS/lib/libdmumps_seq.dylib" \
           -Wl,-install_name,"$DEPS/lib/libdmumps_seq.dylib" \
           -Wl,-force_load,lib/libdmumps.a -Wl,-force_load,lib/libmumps_common.a \
@@ -82,6 +83,7 @@ jobs:
       # delocate bundles the libraries (maturin cannot find gfortran's @rpath ones)
       run: |
         export RUSTFLAGS="-L native=$DEPS/lib -L native=$OPENBLAS/lib"
+        export GETFEM_MUMPS_LIB_DIR="$DEPS/lib" GETFEM_MUMPS_INCLUDE="$DEPS/include"
         cd crates/getfem-python
         maturin build --release --auditwheel skip -i python3.12 -o "$RUNNER_TEMP/dist"
         delocate-wheel -v -w "$RUNNER_TEMP/wheelhouse" "$RUNNER_TEMP"/dist/*.whl

@@ -91,6 +91,33 @@ ranks. Without the feature there is one rank and the MPI calls cost
 nothing. In the repository, `ci/mpi.sh` runs the MPI tests on 1, 2 and 4
 ranks.
 
+Build settings (environment variables; also settable once in `[env]` of
+`.cargo/config.toml`):
+
+- `GETFEM_MUMPS_LIB`: the MUMPS libraries, a space-separated list; default
+  `dmumps_seq`, with the feature `mpi` `dmumps` (Debian's names); another
+  name of an install, or all libraries of a static MUMPS (`dmumps
+  mumps_common pord mpiseq openblas gfortran m`).
+- `GETFEM_MUMPS_LIB_DIR`: their folders, if not standard ones (list).
+- `GETFEM_MUMPS_INCLUDE`: the folders of `dmumps_c.h` and, for the sequential
+  MUMPS, of its `mpi.h` (list; default `/usr/include/mumps_seq` without the
+  feature `mpi`).
+- `MPICC`: the MPI compiler wrapper (feature `mpi`; default `mpicc`).
+- `GETFEM_METIS_DIR`: the prefix of METIS (feature `mpi`), if not standard.
+- `GETFEM_LIBXSMM_TARBALL`: a local libxsmm tarball (offline builds).
+
+The build checks MUMPS as a configure script would, by compiling, linking
+and running small programs (`crates/getfem-mumps/src/ffi`): it must be MUMPS
+5.9 with 32-bit integers and of the build's kind (sequential, or MPI with
+the feature `mpi`), else the build stops; it records the orderings MUMPS
+has. When cross-compiling nothing is run: version and orderings stay
+unchecked.
+
+MUMPS runs with its own defaults (ordering and analysis of its choice);
+`getfem::mumps::library_info()` reports the MUMPS of a process: the
+libraries the build linked, the file loaded, its version, the orderings
+available at build time and those used so far.
+
 Python, in a virtual environment:
 
 ```sh
