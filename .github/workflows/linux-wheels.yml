@@ -47,7 +47,7 @@ jobs:
         cp include/*.h libseq/mpi.h "$DEPS/include/"
         gfortran -shared -o "$DEPS/lib/libdmumps_seq.so" -Wl,-soname,libdmumps_seq.so \
           -Wl,--whole-archive lib/libdmumps.a lib/libmumps_common.a lib/libpord.a lib/libmpiseq.a \
-          -Wl,--no-whole-archive -lopenblas
+          -Wl,--no-whole-archive -lopenblas -lpthread
 
     - name: Build ARPACK-ng
       # with its ISO C binding (dsaupd_c, dseupd_c)
