@@ -103,6 +103,8 @@ Build settings (environment variables; also settable once in `[env]` of
   MUMPS, of its `mpi.h` (list; default `/usr/include/mumps_seq` without the
   feature `mpi`).
 - `MPICC`: the MPI compiler wrapper (feature `mpi`; default `mpicc`).
+- `MPIFC`: the MPI Fortran compiler wrapper (feature `mpi`, required on Linux;
+  default `mpifort`).
 - `GETFEM_METIS_DIR`: the prefix of METIS (feature `mpi`), if not standard.
 - `GETFEM_LIBXSMM_TARBALL`: a local libxsmm tarball (offline builds).
 

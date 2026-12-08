@@ -11,6 +11,15 @@ mod library;
 mod threads;
 use ffi::{Struc, dmumps_c};
 pub use library::{LibraryInfo, library_info};
+
+// MPI's Fortran sentinels, exported from any shared library (build.rs)
+#[cfg(feature = "mpi")]
+#[allow(non_upper_case_globals)]
+mod mpi_sentinels {
+  #[repr(C, align(16))]
+  struct Sentinel<const N: usize>([u8; N]);
+  include!(concat!(env!("OUT_DIR"), "/mpi_sentinels.rs"));
+}
 pub use threads::{BlasInfo, blas_info, num_threads, set_num_threads};
 
 /// Sequential MUMPS is not documented as thread safe: one call at a time.

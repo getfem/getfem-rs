@@ -9,6 +9,8 @@
 // unless cross-compiling (the struct layout as src/ffi/mumps_abi_layout.txt,
 // MUMPS 5.9, its orderings); src/ffi/mumps_seq_check.c, which links only
 // against a sequential MUMPS: the kind.
+// With the feature mpi: src/ffi/mpi_in_place_check.f (compiled by MPIFC,
+// default mpifort) checks MPI_IN_PLACE from Fortran in a shared library.
 use std::env;
 use std::path::Path;
 use std::process::Command;
@@ -27,6 +29,8 @@ fn main() {
     "src/ffi/mumps_abi_check.c",
     "src/ffi/mumps_seq_check.c",
     "src/ffi/mumps_abi_layout.txt",
+    "src/ffi/mpi_in_place_check.f",
+    "src/ffi/mpi_in_place_loader.c",
   ] {
     println!("cargo:rerun-if-changed={f}");
   }
@@ -107,6 +111,7 @@ fn main() {
     };
     panic!("{setting} is {got} MUMPS; the build needs {want}");
   }
+  let sentinels = mpi.then(|| mpi_sentinels(Path::new(&out)));
   if env::var("TARGET").ok() != env::var("HOST").ok() {
     println!(
       "cargo:warning=cross-compiling: MUMPS not run at build time (layout, version, orderings unchecked)"
@@ -162,4 +167,117 @@ fn main() {
   }
   let orderings = value("orderings");
   println!("cargo:rustc-env=GETFEM_MUMPS_ORDERINGS={orderings}");
+  if let Some(Some(sentinels)) = sentinels {
+    mpi_in_place_check(Path::new(&out), &sentinels);
+  }
+}
+
+fn target_os() -> String {
+  env::var("CARGO_CFG_TARGET_OS").unwrap_or_default()
+}
+
+// Fortran MPI sentinels (MPI_IN_PLACE, MPI_BOTTOM, ...): COMMON blocks of
+// mpif.h, compared by address. A static MPI MUMPS defines them in the module
+// linking it; hidden in a shared library (rustc's default), MPI no longer
+// recognizes them. On Linux, defined in Rust (src/lib.rs) and so exported,
+// they bind to MPI's own. Some(names, sizes) if MPIFC compiled the check.
+fn mpi_sentinels(out: &Path) -> Option<Vec<(String, usize)>> {
+  println!("cargo:rerun-if-env-changed=MPIFC");
+  let fc = env::var("MPIFC").unwrap_or_else(|_| "mpifort".into());
+  let obj = out.join("mpi_in_place_check.o");
+  let compiled = Command::new(&fc)
+    .args(["-c", "-fPIC", "src/ffi/mpi_in_place_check.f", "-o"])
+    .arg(&obj)
+    .status()
+    .is_ok_and(|s| s.success());
+  let sentinels: Vec<(String, usize)> = match (compiled, target_os().as_str()) {
+    (true, "linux") => {
+      // nm -P: name type value size (hex); C: common
+      let o = Command::new("nm").arg("-P").arg(&obj).output().expect("nm");
+      String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| match l.split_whitespace().collect::<Vec<_>>()[..] {
+          [name, "C", _, size] => Some((name.to_string(), usize::from_str_radix(size, 16).ok()?)),
+          _ => None,
+        })
+        .collect()
+    }
+    _ => vec![],
+  };
+  let rs: String = sentinels
+    .iter()
+    .map(|(n, k)| {
+      format!(
+        "#[unsafe(no_mangle)]\n#[used]\nstatic mut {n}: Sentinel<{k}> = Sentinel([0; {k}]);\n"
+      )
+    })
+    .collect();
+  std::fs::write(out.join("mpi_sentinels.rs"), rs).unwrap();
+  // on Linux the sentinels need it, else only the check
+  let msg = format!("no MPI Fortran compiler ({fc}; set MPIFC): needed with the feature mpi");
+  match (compiled, target_os() == "linux") {
+    (true, _) => {}
+    (false, true) => panic!("{msg}"),
+    (false, false) => println!("cargo:warning={msg} (MPI_IN_PLACE from Fortran unchecked)"),
+  }
+  compiled.then_some(sentinels)
+}
+
+// The check library as rustc builds a cdylib: all hidden but the entry and
+// the sentinels; loaded RTLD_LOCAL. Linux: an error, else a warning.
+fn mpi_in_place_check(out: &Path, sentinels: &[(String, usize)]) {
+  if target_os() == "windows" {
+    return;
+  }
+  let fc = env::var("MPIFC").unwrap_or_else(|_| "mpifort".into());
+  let lib = out.join("libmpi_in_place_check.so");
+  let mut link = Command::new(&fc);
+  link
+    .args(["-shared", "-fPIC", "-o"])
+    .arg(&lib)
+    .arg(out.join("mpi_in_place_check.o"));
+  if target_os() == "linux" {
+    // the sentinels as src/lib.rs defines them, exported
+    let c: String = sentinels
+      .iter()
+      .map(|(n, k)| format!("__attribute__((aligned(16))) char {n}[{k}] = {{0}};\n"))
+      .collect();
+    std::fs::write(out.join("mpi_sentinels.c"), c).unwrap();
+    let names: String = sentinels.iter().map(|(n, _)| format!(" {n};")).collect();
+    let script = out.join("mpi_in_place_check.map");
+    std::fs::write(
+      &script,
+      format!("{{ global: mpi_in_place_check_;{names} local: *; }};\n"),
+    )
+    .unwrap();
+    link
+      .arg("-x")
+      .arg("c")
+      .arg(out.join("mpi_sentinels.c"))
+      .arg("-x")
+      .arg("none");
+    link.arg(format!("-Wl,--version-script={}", script.display()));
+  } else {
+    link.arg("-Wl,-exported_symbol,_mpi_in_place_check_");
+  }
+  let cc = cc::Build::new().get_compiler().path().to_path_buf();
+  let loader = out.join("mpi_in_place_loader");
+  let mut build = Command::new(cc);
+  build
+    .arg("src/ffi/mpi_in_place_loader.c")
+    .arg("-o")
+    .arg(&loader);
+  if target_os() == "linux" {
+    build.arg("-ldl");
+  }
+  let succeeds = |c: &mut Command| c.status().is_ok_and(|s| s.success());
+  let ok = succeeds(&mut link) && succeeds(&mut build) && succeeds(Command::new(&loader).arg(&lib));
+  let msg = "MPI_IN_PLACE from Fortran code in a shared library not recognized by MPI: \
+             a static MPI MUMPS gives wrong results in shared libraries (e.g. the Python module); \
+             use a shared MUMPS";
+  match (ok, target_os() == "linux") {
+    (true, _) => {}
+    (false, true) => panic!("{msg}"),
+    (false, false) => println!("cargo:warning={msg}"),
+  }
 }
