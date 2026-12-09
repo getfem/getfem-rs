@@ -1,4 +1,4 @@
-# GetFEM-rs 0.9.1
+# GetFEM-rs 0.9.2
 
 A port of [GetFEM](https://getfem.org), the finite element library, to Rust.
 It keeps GetFEM's strengths (the weak form language GWFL, a broad element
