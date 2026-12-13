@@ -73,10 +73,10 @@ fn scalars_compile() {
         defs: &ws.defs,
         fixed: &fixed,
         inputs: &[],
-        vectorized: &|v: &str| v == "u",
         trans: &|_| None,
         trans_der: &|_, _, _| None,
         internal: &|_| false,
+        stand_ins: [None, None],
       };
       assert!(
         crate::ga::compile_scalar(&trees, &cx).is_some(),
@@ -109,6 +109,8 @@ fn vectors_compile() {
     "[Test_p, Test_p*2; 0, Test_p]:[1,2;3,4] + Contract(Grad_Test_u,1,2)*p + Swap_indices(Grad_Test_u,1,2):Grad_u",
     "Index_move_last(Grad_Test_u,1):Grad_u + Contract(Grad_Test_u,2,u,1).u + (Test_u./exp(u.*u)).X",
     "Hess_Test_p:Hess_p + (Hess_Test_u:Id(meshdim)).u + q*Test_p + Test_w.u + (w.u)*Test_w(1)",
+    // scaled vectorized tests
+    "u.(2*Test_u) + Grad_u:(Grad_Test_u/2)",
   ];
   const FACES: &[&str] = &[
     "(((Reshape(Grad_u,meshdim,meshdim))')*Normal).Test_u",
@@ -131,10 +133,10 @@ fn vectors_compile() {
           defs: &ws.defs,
           fixed: &fixed,
           inputs: &[],
-          vectorized: &|v: &str| v == "u",
           trans: &|_| None,
           trans_der: &|_, _, _| None,
           internal: &|_| false,
+          stand_ins: [None, None],
         };
         assert!(
           crate::ga::compile_vector(&trees, &cx).is_some(),
@@ -147,9 +149,9 @@ fn vectors_compile() {
           ws.assembled_vector()
         };
         assert!(a.iter().all(|x| x.is_finite()), "{gt}: {e}");
-        // fused over the points (ga/fuse.rs), GEMM threshold as set, 0 and
-        // never, as point by point
-        crate::ga::NO_FUSE.set(true);
+        // the factored test functions (ga/factor.rs), GEMM threshold as set,
+        // 0 and never, against the full test tensors point by point
+        crate::ga::NO_FACTOR.set(true);
         let a0 = {
           ws.clear_expressions();
           ws.add_expression(e, &mim, region).unwrap();
@@ -157,7 +159,7 @@ fn vectors_compile() {
           ws.assembled_vector()
         }
         .to_vec();
-        crate::ga::NO_FUSE.set(false);
+        crate::ga::NO_FACTOR.set(false);
         let scale = a0.iter().fold(0.0f64, |m, x| m.max(x.abs()));
         for g in [None, Some(0), Some(usize::MAX)] {
           crate::ga::TEST_GEMM_MIN.set(g);
@@ -174,7 +176,7 @@ fn vectors_compile() {
             .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
           assert!(
             err <= 1e-12 * scale,
-            "{gt}: {e}: fused ({g:?}) differs by {err:e} (scale {scale:e})"
+            "{gt}: {e}: factored (GEMM {g:?}) differs by {err:e} (scale {scale:e})"
           );
         }
       }
@@ -215,10 +217,20 @@ fn matrices_compile() {
     "(mu2*Trace(Grad_Test_u)*Id(meshdim) + mu2*(Grad_Test_u'+Grad_Test_u)):Grad_Test2_u",
     "Hess_Test_p:Hess_Test2_p + (Hess_Test_u:Id(meshdim)).Test2_u + q*Test_p*Test2_p",
     "Test_w.Test2_u + Test_w.Test2_w + (Test2_w.u)*Test_p",
-    // a full tensor of the column tests contracted with the row gradient
-    // (ContractionOpt02, the tangents of hyperelastic models)
+    // the column tests through a field gradient, contracted with the row
+    // gradient (the tangents of hyperelastic models)
     "(Grad_Test2_u*Grad_u' + Grad_u*Grad_Test2_u'):Grad_Test_u",
     "(mu*(Grad_Test2_u+Grad_Test2_u') + lambda*Trace(Grad_Test2_u)*Id(meshdim)):Grad_Test_u",
+    // separable (A = c1 c2^T): products of a factor on each test function,
+    // under scalar factors, divisors and signs
+    "Trace(Hess_Test_p)*Trace(Hess_Test2_p)",
+    "-(Grad_Test_p.X)*Test2_p*2/mu",
+    "(Grad_Test_u:Id(meshdim))*Test2_p + Test_p*Div_Test2_u",
+    "mu2*Div_Test_u*Div_Test2_u",
+    "(Grad_Test_u:Grad_u)*(Test2_u.u)",
+    // values and gradients on one side (factored: several derivatives)
+    "(Test2_u.*Test_u).X + Grad_Test_u:Grad_Test2_u",
+    "Grad_Test_p.Grad_Test2_p + Test_p*Test2_p",
   ];
   for (n, gt) in [(2, "GT_PK(2,1)"), (2, "GT_QK(2,2)"), (3, "GT_PK(3,1)")] {
     let (mut ws, mim) = setup(n, 2, gt);
@@ -233,14 +245,24 @@ fn matrices_compile() {
         defs: &ws.defs,
         fixed: &fixed,
         inputs: &[],
-        vectorized: &|v: &str| v == "u",
         trans: &|_| None,
         trans_der: &|_, _, _| None,
         internal: &|_| false,
+        stand_ins: [None, None],
       };
       let trees = ws.trees(e, &mim, &r, 2).unwrap();
-      let ok = crate::ga::compile_matrix(&trees, &cx).is_some();
-      assert!(ok, "{e} not compiled\n{}", trees[0].debug_string());
+      let g = crate::ga::compile_matrix(&trees, &cx);
+      assert!(g.is_some(), "{e} not compiled\n{}", trees[0].debug_string());
+      // the last two: factored with several derivatives
+      let factored = g
+        .unwrap()
+        .instructions
+        .iter()
+        .any(|i| matches!(i, crate::ga::Instruction::FactoredMat { .. }));
+      assert!(
+        factored || !MATRIX[MATRIX.len() - 2..].contains(e),
+        "{e} not factored"
+      );
       let a = {
         ws.clear_expressions();
         ws.add_expression(e, &mim, -1).unwrap();
@@ -249,9 +271,9 @@ fn matrices_compile() {
       }
       .to_csr();
       assert!(a.val.iter().all(|x| x.is_finite()), "{gt}: {e}");
-      // fused over the points (ga/fuse.rs), GEMM threshold as set, 0 and
-      // never, as point by point
-      crate::ga::NO_FUSE.set(true);
+      // the factored test functions (ga/factor.rs), GEMM threshold as set, 0
+      // and never, against the full test tensors point by point
+      crate::ga::NO_FACTOR.set(true);
       let a0 = {
         ws.clear_expressions();
         ws.add_expression(e, &mim, -1).unwrap();
@@ -259,7 +281,7 @@ fn matrices_compile() {
         ws.assembled_matrix()
       }
       .to_csr();
-      crate::ga::NO_FUSE.set(false);
+      crate::ga::NO_FACTOR.set(false);
       let scale = a0.val.iter().fold(0.0f64, |m, x| m.max(x.abs()));
       let dense = |k: &getfem_linalg::Csr<f64>| -> Vec<f64> {
         let mut d = vec![0.0; k.nrows * k.ncols];
@@ -287,15 +309,190 @@ fn matrices_compile() {
           .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
         assert!(
           err <= 1e-12 * scale,
-          "{gt}: {e}: fused ({g:?}) differs by {err:e} (scale {scale:e})"
+          "{gt}: {e}: factored (GEMM {g:?}) differs by {err:e} (scale {scale:e})"
         );
       }
     }
   }
 }
 
+/// matrix terms coupling an im variable (no base: its own tests) with
+/// FEM variables, factored against the full test tensors (assembled at
+/// each point)
+#[test]
+fn im_couplings() {
+  const MATRIX: &[&str] = &[
+    "Test_r*Div_Test2_u",
+    "(Grad_Test_u:Id(meshdim))*Test2_r + Test_r*Test2_p*X(1)",
+    "r*Test_p*Test2_r + Test_r*Test2_r",
+  ];
+  for (n, gt) in [(2, "GT_PK(2,1)"), (3, "GT_PK(3,1)")] {
+    let (mut ws, mim) = setup(n, 2, gt);
+    let imd = getfem_fem::im_data::ImData::new(&mim, -1, &[]).unwrap();
+    ws.add_im_variable("r", &imd).unwrap();
+    let nr = imd.nb_values().unwrap();
+    ws.set_variable(
+      "r",
+      &(0..nr).map(|i| (0.3 * i as f64).sin()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    for e in MATRIX {
+      let run = |ws: &mut Workspace, full: bool| -> Vec<f64> {
+        crate::ga::NO_FACTOR.set(full);
+        ws.clear_expressions();
+        ws.add_expression(e, &mim, -1).unwrap();
+        ws.assembly(2, false).unwrap();
+        crate::ga::NO_FACTOR.set(false);
+        let k = ws.assembled_matrix().to_csr();
+        let mut d = vec![0.0; k.nrows * k.ncols];
+        for r in 0..k.nrows {
+          for p in k.ptr[r]..k.ptr[r + 1] {
+            d[r * k.ncols + k.idx[p]] = k.val[p];
+          }
+        }
+        d
+      };
+      let (a, a0) = (run(&mut ws, false), run(&mut ws, true));
+      let scale = a0.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+      let err = a
+        .iter()
+        .zip(&a0)
+        .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
+      assert!(
+        scale > 0.0 && err <= 1e-12 * scale,
+        "{gt}: {e}: differs by {err:e} (scale {scale:e})"
+      );
+    }
+  }
+}
+
+/// several terms in one assembly: the factored ones merged per test
+/// functions (one element matrix or vector per group), against the full
+/// test tensors
+#[test]
+fn merged_terms() {
+  const MATRIX: &[&str] = &[
+    "Test_u.Test2_u",
+    "mu*Grad_Test_u:Grad_Test2_u",
+    "lambda*Div_Test_u*Div_Test2_u + (Test_u.*Test2_u).X",
+    "p*Test_p*Test2_p",
+    "Grad_Test_p.Grad_Test2_p*X(1)",
+    "Test_p*Div_Test2_u",
+    "mu2*Sym(Grad_Test_u):Grad_Test2_u",
+  ];
+  const VECTOR: &[&str] = &[
+    "u.Test_u",
+    "Grad_u:Grad_Test_u",
+    "p*Test_p",
+    "Grad_p.Grad_Test_p*X(1)",
+    "Div_Test_u*p",
+  ];
+  for (n, gt) in [(2, "GT_PK(2,1)"), (2, "GT_QK(2,2)"), (3, "GT_PK(3,1)")] {
+    let (mut ws, mim) = setup(n, 2, gt);
+    let r = mim.linked_mesh().snapshot().all_convexes();
+    let fixed = |v: &str| match v {
+      "lambda" => Some(vec![3.0]),
+      "mu" => Some(vec![2.0]),
+      _ => None,
+    };
+    for (order, list, groups) in [(2, MATRIX, 3), (1, VECTOR, 2)] {
+      // one factored assembly per group of test functions
+      let cx = crate::ga::CompileCtx {
+        defs: &ws.defs,
+        fixed: &fixed,
+        inputs: &[],
+        trans: &|_| None,
+        trans_der: &|_, _, _| None,
+        internal: &|_| false,
+        stand_ins: [None, None],
+      };
+      let mut trees = vec![];
+      for e in list {
+        trees.extend(ws.trees(e, &mim, &r, order).unwrap().iter().cloned());
+      }
+      let g = if order == 2 {
+        crate::ga::compile_matrix(&trees, &cx)
+      } else {
+        crate::ga::compile_vector(&trees, &cx)
+      }
+      .unwrap();
+      let nf = g.instructions.iter().filter(|i| {
+        matches!(
+          i,
+          crate::ga::Instruction::FactoredMat { .. } | crate::ga::Instruction::FactoredVec { .. }
+        )
+      });
+      assert_eq!(nf.count(), groups, "{gt}: order {order}");
+      let run = |ws: &mut Workspace, full: bool| -> Vec<f64> {
+        crate::ga::NO_FACTOR.set(full);
+        ws.clear_expressions();
+        for e in list {
+          ws.add_expression(e, &mim, -1).unwrap();
+        }
+        ws.assembly(order, false).unwrap();
+        crate::ga::NO_FACTOR.set(false);
+        if order == 2 {
+          let k = ws.assembled_matrix().to_csr();
+          let mut d = vec![0.0; k.nrows * k.ncols];
+          for r in 0..k.nrows {
+            for p in k.ptr[r]..k.ptr[r + 1] {
+              d[r * k.ncols + k.idx[p]] = k.val[p];
+            }
+          }
+          d
+        } else {
+          ws.assembled_vector().to_vec()
+        }
+      };
+      let (a, a0) = (run(&mut ws, false), run(&mut ws, true));
+      let scale = a0.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+      let err = a
+        .iter()
+        .zip(&a0)
+        .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
+      assert!(
+        err <= 1e-12 * scale,
+        "{gt}: order {order}: merged differs by {err:e} (scale {scale:e})"
+      );
+    }
+  }
+}
 /// interpolate transformations (expression, neighbor element), elementary
 /// transformations
+/// the boxes of a target mesh, kept between assemblies, rebuilt when the
+/// mesh changes: the same as a fresh workspace on the changed mesh
+#[test]
+fn transformation_after_a_mesh_change() {
+  // the area of the points with a target on m2 (moved: another area)
+  let pot = |ws: &mut Workspace, mim: &MeshIm| {
+    ws.clear_expressions();
+    ws.add_expression("Interpolate_filter(T, 1, 1)", mim, -1)
+      .unwrap();
+    ws.assembly(0, false).unwrap();
+    ws.assembled_potential()
+  };
+  let gt = geotrans_descriptor("GT_PK(2,1)").unwrap();
+  let with_t = |moved: bool| {
+    let (mut ws, mim) = setup(2, 3, "GT_PK(2,1)");
+    let m2 = regular_unit_mesh(&[3, 3], &gt).unwrap();
+    if moved {
+      m2.modify(|d| d.translate(&[0.1, 0.0])).unwrap();
+    }
+    let m = mim.linked_mesh();
+    ws.add_interpolate_transformation_from_expression("T", &m, &m2, "0.9*X+0.05*sin(3*X)")
+      .unwrap();
+    (ws, mim, m2)
+  };
+  let (mut ws, mim, m2) = with_t(false);
+  let a0 = pot(&mut ws, &mim);
+  m2.modify(|d| d.translate(&[0.1, 0.0])).unwrap();
+  let a1 = pot(&mut ws, &mim);
+  let (mut ws2, mim2, _) = with_t(true);
+  let b = pot(&mut ws2, &mim2);
+  assert!(a1 != a0, "{a0} {a1}");
+  assert_eq!(a1, b);
+}
+
 #[test]
 fn transformations_compile() {
   use getfem_geom::region::inner_faces;
@@ -310,16 +507,27 @@ fn transformations_compile() {
     "Interpolate_filter(S, Interpolate(Test_p,S)*p, 1) + Interpolate_filter(S, Test_p, 0)",
     "Interpolate(Div_Test_u,T)*Interpolate(Div_u,T) + Interpolate(Div_u,T)*Test_p",
     "Elementary_transformation(Test_u, P0).u + Elementary_transformation(Test_p, P0)*p",
+    // plain and elementary on one test function (split by kinds)
+    "(Elementary_transformation(Test_p, P0) - Test_p)*p + (Elementary_transformation(Grad_Test_u, P0) + Grad_Test_u):Grad_u",
   ];
   const MATRIX: &[&str] = &[
     "Interpolate(Test_p,T)*Test2_p + Interpolate(Test_u,T).Interpolate(Test2_u,T)",
     "Interpolate_filter(S, Interpolate(Grad_Test_p,S).Grad_Test2_p, 1)",
     "Elementary_transformation(Test_u, P0).Elementary_transformation(Test2_u, P0) + Elementary_transformation(Grad_Test_p, P0).Grad_Test2_p",
+    // plain and elementary on one or both test functions (split by kinds)
+    "(Elementary_transformation(Test_p, P0) - Test_p)*(Elementary_transformation(Test2_p, P0) - Test2_p)",
+    "(Elementary_transformation(Grad_Test_u, P0) + 2*Grad_Test_u):Grad_Test2_u",
   ];
   const INNER_SCALAR: &[&str] =
     &["sqr(Interpolate(p,neighbor_element)-p) + Interpolate(Normal,neighbor_element).Normal"];
   const INNER_MATRIX: &[&str] = &[
     "(Interpolate(Test_p,neighbor_element)-Test_p)*(Interpolate(Test2_p,neighbor_element)-Test2_p)",
+    // gradient jumps (nonzero for continuous elements)
+    "((Interpolate(Grad_Test_p,neighbor_element)-Grad_Test_p).Normal)*((Interpolate(Grad_Test2_p,neighbor_element)-Grad_Test2_p).Normal)",
+    "(Interpolate(Grad_Test_u,neighbor_element)-Grad_Test_u):(Interpolate(Grad_Test2_u,neighbor_element)-Grad_Test2_u)",
+  ];
+  const INNER_VECTOR: &[&str] = &[
+    "((Interpolate(Grad_p,neighbor_element)-Grad_p).Normal)*((Interpolate(Grad_Test_p,neighbor_element)-Grad_Test_p).Normal)",
   ];
 
   let dense = |k: getfem_linalg::Csr<f64>| -> Vec<f64> {
@@ -376,11 +584,27 @@ fn transformations_compile() {
       (VECTOR, 1, None),
       (MATRIX, 2, None),
       (INNER_SCALAR, 0, Some(&inner)),
+      (INNER_VECTOR, 1, Some(&inner)),
       (INNER_MATRIX, 2, Some(&inner)),
     ] {
       for e in list {
         let a = run(&mut ws, e, order, region);
         assert!(a.iter().all(|x| x.is_finite()), "{gt}: {e}");
+        // factored (interpolated test functions too) against the full test
+        // tensors
+        crate::ga::NO_FACTOR.set(true);
+        let a0 = run(&mut ws, e, order, region);
+        crate::ga::NO_FACTOR.set(false);
+        let scale = a0.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let err = a
+          .iter()
+          .zip(&a0)
+          .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
+        // (a zero result: the jumps of continuous elements)
+        assert!(
+          err <= 1e-12 * scale.max(1.0),
+          "{gt}: {e}: differs by {err:e} (scale {scale:e})"
+        );
       }
     }
   }
@@ -552,10 +776,9 @@ fn elasticity_forms_agree() {
   }
 }
 
-/// contractions of two vectorized gradients (ContractionOpt22, a scalar
-/// block), also in sums with Opt11, against the same forms on dense
-/// tensors (Grad_Test_u*Id: no structure); fused (GEMM threshold as set, 0,
-/// never) and point by point
+/// contractions of two vectorized gradients, also in sums with values,
+/// against the same forms through Id (another structure of A); GEMM
+/// threshold as set, 0, never
 #[test]
 fn structured_forms_agree() {
   const PAIRS: &[(&str, &str)] = &[
@@ -593,16 +816,9 @@ fn structured_forms_agree() {
     for (e, e0) in PAIRS {
       let d0 = dense(e0);
       let scale = d0.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-      for (fuse, g) in [
-        (false, None),
-        (true, None),
-        (true, Some(0)),
-        (true, Some(usize::MAX)),
-      ] {
-        crate::ga::NO_FUSE.set(!fuse);
+      for g in [None, Some(0), Some(usize::MAX)] {
         crate::ga::TEST_GEMM_MIN.set(g);
         let d = dense(e);
-        crate::ga::NO_FUSE.set(false);
         crate::ga::TEST_GEMM_MIN.set(None);
         let err = d
           .iter()
@@ -610,7 +826,7 @@ fn structured_forms_agree() {
           .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
         assert!(
           err <= 1e-12 * scale,
-          "{gt}: {e} (fused {fuse}, {g:?}): differs by {err:e}"
+          "{gt}: {e} (GEMM {g:?}): differs by {err:e}"
         );
       }
     }
@@ -1181,10 +1397,7 @@ fn hyperelastic_tangent_instructions() {
     crate::ga::COMPILED.with(|c| {
       for s in c.borrow().iter() {
         let n: usize = s.kinds.values().sum();
-        eprintln!(
-          "{e}: {n} instructions, {} on two tests, fused {:?}",
-          s.two_tests, s.fused_leaves
-        );
+        eprintln!("{e}: {n} instructions, {} on two tests", s.two_tests);
         eprintln!("  {:?}", s.kinds);
         eprintln!("  on two tests: {:?}", s.two_tests_kinds);
       }
@@ -1240,4 +1453,24 @@ fn rewrite_keeps_matrices() {
       );
     }
   }
+}
+
+/// A long operator chain (a sum of 1000 terms, as deep as long) compiles in
+/// a test thread's stack: the compiler walks it without recursing per term
+#[test]
+fn long_sum_compiles() {
+  let (mut ws, mim) = setup(2, 2, "GT_PK(2,1)");
+  let e = vec!["p"; 1000].join("+");
+  ws.add_expression(&e, &mim, -1).unwrap();
+  ws.assembly(0, false).unwrap();
+  ws.clear_expressions();
+  ws.add_expression("1000*p", &mim, -1).unwrap();
+  let want = {
+    ws.assembly(0, false).unwrap();
+    ws.assembled_potential()
+  };
+  ws.clear_expressions();
+  ws.add_expression(&e, &mim, -1).unwrap();
+  ws.assembly(0, false).unwrap();
+  assert!((ws.assembled_potential() - want).abs() <= 1e-10 * want.abs());
 }

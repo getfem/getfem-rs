@@ -308,3 +308,13 @@ fn native_functions_and_differentiability() {
     assert!(asm(&format!("half_sqr_{f}(u)"), 2).is_ok(), "half_sqr_{f}");
   }
 }
+
+/// GWFL functions defined recursively, directly or through another one:
+/// refused (an assembly would not end)
+#[test]
+fn recursive_functions_refused() {
+  assert!(getfem_gwfl::define_gwfl_function("rec_self", 1, "rec_self(t)+1", "", "").is_err());
+  getfem_gwfl::define_gwfl_function("rec_a", 1, "rec_b(t)+1", "", "").unwrap();
+  assert!(getfem_gwfl::define_gwfl_function("rec_b", 1, "2*rec_a(t)", "", "").is_err());
+  getfem_gwfl::define_gwfl_function("rec_c", 1, "rec_a(t)", "", "").unwrap();
+}

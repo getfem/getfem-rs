@@ -4,8 +4,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use getfem_geom::geotrans::{GeotransInvConvex, Inverse};
 use getfem_geom::mesh::{Mesh, MeshData};
 use getfem_geom::search::RTree;
+use getfem_linalg::tensor::Tensor;
 
 use crate::defs::Defs;
 use crate::semantic::{Ctx, analyse_str};
@@ -34,7 +36,7 @@ pub(crate) enum InitializedTransformation {
   Expression {
     source_geometry: u64,
     target: Arc<MeshData>,
-    boxes: Boxes,
+    boxes: Arc<Boxes>,
   },
   Neighbor,
   Contact(Box<crate::contact::InitializedContact>),
@@ -57,8 +59,13 @@ pub(crate) fn analyse_expression(
 
 impl InitializedTransformation {
   /// the initialized transformation of t (its expression is checked,
-  /// compiled with the assembly)
-  pub(crate) fn new(t: &InterpolateTransformation, defs: &Defs) -> Result<Self> {
+  /// compiled with the assembly); boxes: the boxes of a target mesh (kept
+  /// by the workspace while the mesh is unchanged)
+  pub(crate) fn new(
+    t: &InterpolateTransformation,
+    defs: &Defs,
+    boxes: &mut dyn FnMut(&MeshData) -> Result<Arc<Boxes>>,
+  ) -> Result<Self> {
     match t {
       InterpolateTransformation::Neighbor => Ok(InitializedTransformation::Neighbor),
       InterpolateTransformation::Contact(_) => Err(Error::Internal(
@@ -73,7 +80,7 @@ impl InitializedTransformation {
         let target = target.snapshot();
         Ok(InitializedTransformation::Expression {
           source_geometry: source.snapshot().geometry_version(),
-          boxes: Boxes::new(&target)?,
+          boxes: boxes(&target)?,
           target,
         })
       }
@@ -89,7 +96,7 @@ pub(crate) struct Boxes {
 }
 
 impl Boxes {
-  fn new(m: &MeshData) -> Result<Self> {
+  pub(crate) fn new(m: &MeshData) -> Result<Self> {
     let n = m.dim();
     let mut tree = RTree::new(n, 0.0);
     let mut bounds = BTreeMap::new();
@@ -118,40 +125,84 @@ impl Boxes {
   /// interpolate_transformation_expression::transform): boxes by
   /// decreasing rating, inversion tolerance 1e-4, else the nearest convex
   /// within 5e-3 in reference coordinates.
-  pub(crate) fn locate(&self, m: &MeshData, p: &[f64]) -> Result<Option<(usize, Vec<f64>)>> {
-    let mut rated: Vec<(f64, usize)> = self
-      .tree
-      .find_boxes_at_point(p)?
-      .into_iter()
-      .map(|cv| {
-        let (lo, hi) = &self.bounds[&cv];
-        let mut r: f64 = 1.0;
-        for i in 0..p.len() {
-          let h = hi[i] - lo[i];
-          if h > 0.0 {
-            r = r.min((hi[i] - p[i]).min(p[i] - lo[i]) / h);
-          }
+  /// (the nodes of the convex and the reference point in w: g, inv.xref)
+  pub(crate) fn locate(
+    &self,
+    m: &MeshData,
+    p: &[f64],
+    w: &mut LocateWork,
+  ) -> Result<Option<usize>> {
+    w.rated.clear();
+    for cv in self.tree.find_boxes_at_point(p)? {
+      let (lo, hi) = &self.bounds[&cv];
+      let mut r: f64 = 1.0;
+      for i in 0..p.len() {
+        let h = hi[i] - lo[i];
+        if h > 0.0 {
+          r = r.min((hi[i] - p[i]).min(p[i] - lo[i]) / h);
         }
-        (r, cv)
-      })
-      .collect();
-    rated.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut best: Option<(f64, usize, Vec<f64>)> = None;
-    for &(_, cv) in rated.iter().rev() {
+      }
+      w.rated.push((r, cv));
+    }
+    w.rated
+      .sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut best: Option<(f64, usize)> = None;
+    for k in (0..w.rated.len()).rev() {
+      let cv = w.rated[k].1;
       let gt = m.trans_of_convex(cv);
-      let inv = gt.invert(&m.points_of_convex(cv), p, 1e-4, false)?;
-      if !inv.converged {
+      m.points_of_convex_into(cv, &mut w.g);
+      gt.invert_into(&w.g, p, 1e-4, false, &mut w.gic, &mut w.inv)?;
+      if !w.inv.converged {
         continue;
       }
-      if inv.inside {
-        return Ok(Some((cv, inv.xref)));
+      if w.inv.inside {
+        return Ok(Some(cv));
       }
-      let d = gt.convex_ref().is_in(&inv.xref)?;
-      if best.as_ref().is_none_or(|b| d < b.0) {
-        best = Some((d, cv, inv.xref));
+      let d = gt.convex_ref().is_in(&w.inv.xref)?;
+      if best.is_none_or(|b| d < b.0) {
+        best = Some((d, cv));
+        std::mem::swap(&mut w.g, &mut w.best_g);
+        w.best_xref.clone_from(&w.inv.xref);
       }
     }
-    Ok(best.filter(|b| b.0 < 5e-3).map(|b| (b.1, b.2)))
+    Ok(match best.filter(|b| b.0 < 5e-3) {
+      Some((_, cv)) => {
+        std::mem::swap(&mut w.g, &mut w.best_g);
+        w.inv.xref.clone_from(&w.best_xref);
+        Some(cv)
+      }
+      None => None,
+    })
+  }
+}
+
+/// The work of Boxes::locate, kept across points: the candidate convexes,
+/// the nodes and the inversion (GetFEM geotrans_inv_convex), the best
+/// candidate outside
+pub(crate) struct LocateWork {
+  rated: Vec<(f64, usize)>,
+  pub g: Tensor<f64>,
+  gic: GeotransInvConvex,
+  pub inv: Inverse,
+  best_g: Tensor<f64>,
+  best_xref: Vec<f64>,
+}
+
+impl Default for LocateWork {
+  fn default() -> Self {
+    LocateWork {
+      rated: vec![],
+      g: Tensor::zeros(&[0, 0]),
+      gic: GeotransInvConvex::default(),
+      inv: Inverse {
+        xref: vec![],
+        converged: false,
+        inside: false,
+        residual: 0.0,
+      },
+      best_g: Tensor::zeros(&[0, 0]),
+      best_xref: vec![],
+    }
   }
 }
 

@@ -187,13 +187,21 @@ impl<T: Scalar> ColMatrix<T> {
   }
 }
 
-/// first position >= ind of a row >= c in col, as GetFEM's
-/// add_elem_matrix (branches, not the branch-free partition_point: the
-/// branches are predicted mostly, the chain of dependent loads of a
-/// branch-free search costs twice the time)
+/// first position >= ind of a row >= c in col: the rows of an element
+/// come in increasing order, a few entries apart, so first a bracket
+/// ind + 1, 2, 4, ... entries ahead (galloping), then a binary search in it
+/// (branches, not the branch-free partition_point: the branches are
+/// predicted mostly, the chain of dependent loads of a branch-free search
+/// costs twice the time)
 #[inline]
 fn lower_bound<T>(col: &[(usize, T)], mut ind: usize, c: usize) -> usize {
-  let mut count = col.len() - ind;
+  let (n, mut hi, mut step) = (col.len(), ind, 1);
+  while hi < n && col[hi].0 < c {
+    ind = hi + 1;
+    hi = ind + step;
+    step *= 2;
+  }
+  let mut count = hi.min(n) - ind;
   while count > 0 {
     let step = count / 2;
     let l = ind + step;

@@ -1,6 +1,7 @@
-# GetFEM-rs 0.9.2
+# GetFEM-rs 0.9.3
 
-A port of [GetFEM](https://getfem.org), the finite element library, to Rust.
+A finite element library in Rust, part of the
+[GetFEM](https://getfem.org) project and to a large extent a port of GetFEM.
 It keeps GetFEM's strengths (the weak form language GWFL, a broad element
 and integration catalogue, models for large strains, plasticity, contact and
 continuation, level sets with integration on cut elements, XFEM in 2D and 3D
@@ -11,8 +12,8 @@ and goes beyond the original in speed and correctness:
   residuals and tangents are derived symbolically and compiled in-process,
   with no code generation step.
 - Performance: the tangent and residual of a 29 106-DOF nonlinear
-  elasticity model on Q2 hexahedra assembled in 0.14 s on one core; fields
-  at 110 000 points per second on curved meshes (see Performance).
+  elasticity model on Q2 hexahedra assembled in 0.08 s on one core; fields
+  at 120 000 points per second on curved meshes (see Performance).
 - Rust: unsafe code only in the MUMPS, libxsmm and MPI bindings; GetFEM's
   crashes found by the port are errors here.
 - Python: the module `getfem_rs`, close to GetFEM's Python interface.
@@ -221,7 +222,7 @@ segment given by level sets).
 
 ## Performance
 
-Measured on 3 Nov 2026 on one i9-13900K, wall time, best of several runs.
+Measured on 13 Dec 2026 on one i9-13900K, wall time, best of several runs.
 
 The benchmark `cargo bench -p getfem --bench model` times what Newton
 assembles at each iteration (a nonlinear elasticity term, mass and source
@@ -230,32 +231,31 @@ after the first assembly, on one core:
 
 | elements | DOFs | time [s] |
 | --- | --- | --- |
-| P2 tetrahedra | 29 106 | 0.149 |
-| Q2 hexahedra | 29 106 | 0.137 |
-| 27-node hexahedra, 14-point rule | 29 106 | 0.096 |
-| 20-node hexahedra, 14-point rule | 15 906 | 0.059 |
-| Q1 hexahedra | 15 606 | 0.048 |
-| P2 isoparametric triangles | 81 204 | 0.071 |
+| P2 tetrahedra | 29 106 | 0.093 |
+| Q2 hexahedra | 29 106 | 0.080 |
+| 27-node hexahedra, 14-point rule | 29 106 | 0.065 |
+| 20-node hexahedra, 14-point rule | 15 906 | 0.037 |
+| Q1 hexahedra | 15 606 | 0.033 |
+| P2 isoparametric triangles | 81 204 | 0.059 |
 
-On 4 threads (`getfem::set_num_threads`) the assembly is 2.0 to 3.5 times
-faster; with MUMPS on 4 threads too (`getfem::mumps::set_num_threads`,
-pthread OpenBLAS) a Newton iteration is 1.20 to 1.74 times faster. On 8 MPI
-ranks (111 000 DOFs) the assembly is 4.9 to 5.7 times and MUMPS 3.1 to 3.3
-times faster.
+On larger meshes (about 360 000 DOFs in 3D, 1.3 million in 2D), on 8
+threads (`getfem::set_num_threads`) the assembly is 2.1 to 2.7 times faster
+(MUMPS on one thread). On 8 MPI ranks (the feature `mpi`) the assembly is
+3.8 to 4.7 times and MUMPS 3.7 to 4.0 times faster in 3D.
 
 The benchmark `cargo bench -p getfem --bench interp3d` evaluates fields of
-curved second order meshes at 20 000 points: 0.16 to 0.18 s, the point
+curved second order meshes at 20 000 points: 0.16 to 0.17 s, the point
 location included. The benchmark `cargo bench -p getfem --bench cut3d`
 builds the cut and the integration methods of 4^3 to 8^3 cubes of
-tetrahedra cut by spheres in 0.5 to 1.4 s, the measures within 8e-6
+tetrahedra cut by spheres in 0.5 to 1.3 s, the measures within 4e-6
 (relative).
 
-Against GetFEM bda44707 (built with serial OpenBLAS, one core), GetFEM-rs's
-time over GetFEM's, geometric means: 0.63 on the 70 cases of the benchmark
-`assembly` (GetFEM's `tests/test_assembly.cc`, the Ogden stress term,
-curved meshes), 0.77 on the 50 of `opt_assembly` (GetFEM's
-`contrib/opt_assembly`), 0.63 on the models, 0.15 on fields at points and
-0.11 on cut cells.
+Against GetFEM 5.6 (built with BLAS and LAPACK, serial OpenBLAS, one core),
+GetFEM-rs's time over GetFEM's, geometric means: 0.41 on the 70 cases of the
+benchmark `assembly` (GetFEM's `tests/test_assembly.cc`, the Ogden stress
+term, curved meshes), 0.56 on the 50 of `opt_assembly` (GetFEM's
+`contrib/opt_assembly`), 0.40 on the models, 0.14 on fields at points and
+0.11 on cut cells; no case is slower.
 
 ## Documentation
 
@@ -266,9 +266,21 @@ curved meshes), 0.77 on the 50 of `opt_assembly` (GetFEM's
   `KNOWN_ISSUES.md` and `DEVIATIONS.md` (the defects of GetFEM that
   GetFEM-rs does not reproduce, the behaviour that differs on purpose).
 
-## License
+## Authors and license
+
+Copyright (C) 2026 Konstantinos Poulios.
+
+GetFEM-rs is developed by Konstantinos Poulios. The port of GetFEM's C++
+code to Rust and its further development were done with the help of
+Anthropic's Claude models (Claude Code).
+
+GetFEM-rs is part of the GetFEM project and to a large extent a port of
+GetFEM, Copyright (C) Yves Renard, Julien Pommier and the GetFEM
+contributors; the parts ported from it keep their authors' copyright. The
+two codes are kept partially in sync: GetFEM-rs follows GetFEM's
+development, and the defects found by the port are reported to GetFEM. The
+meshes in `data/meshes` and the reference data of `getfem-tests` were
+produced with, or taken from, GetFEM.
 
 GNU Lesser General Public License, version 3 or later (`COPYING.LESSER`,
-`COPYING`), as GetFEM. GetFEM-rs is a port of GetFEM (Yves Renard, Julien
-Pommier and the GetFEM contributors); the meshes in `data/meshes` and the
-reference data of `getfem-tests` were produced with, or taken from, GetFEM.
+`COPYING`), as GetFEM.

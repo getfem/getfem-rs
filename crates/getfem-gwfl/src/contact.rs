@@ -93,9 +93,6 @@ pub(crate) struct DPoint {
   pub phi: Vec<f64>,
   /// I + grad u
   pub f: Mat,
-  /// basis values val[i] and gradients grad[i + nd*r]
-  pub val: Vec<f64>,
-  pub grad: Vec<f64>,
 }
 
 /// sign, 1 at 0
@@ -167,8 +164,6 @@ impl Disp {
       geo,
       phi,
       f,
-      val,
-      grad,
     })
   }
 }
@@ -248,10 +243,10 @@ impl Obstacle {
       defs: &d,
       fixed: &fixed,
       inputs: &["X"],
-      vectorized: &|_| false,
       trans: &no_trans,
       trans_der: &no_der,
       internal: &|_| false,
+      stand_ins: [None, None],
     };
     let unsupported = || Error::Unsupported {
       expr: expr.to_string(),
@@ -346,11 +341,13 @@ pub(crate) struct Hit {
   pub target: Option<(usize, Option<usize>, Vec<f64>)>,
   /// status 2: the point on the obstacle
   pub x: Option<Vec<f64>>,
-  /// derivatives w.r.t. the displacement at the source (disp_x, test
-  /// functions of the source element) and at the target (disp_y, test
-  /// functions of the target element): d[k + nt*j]
+  /// the derivative of the target point w.r.t. the displacement at the
+  /// source (disp_x): the coefficients of the values of its test functions
+  /// (der_x[0], n x n) and of their gradients (der_x[1], n x n x n; empty:
+  /// zero); at the target (disp_y): of the values (der_y); column-major
+  /// (rewrite::derivatives)
   pub disp_x: String,
-  pub der_x: Vec<f64>,
+  pub der_x: [Vec<f64>; 2],
   pub disp_y: String,
   pub der_y: Vec<f64>,
 }
@@ -888,24 +885,24 @@ impl InitializedContact {
       target: None,
       x: None,
       disp_x: b_x.disp.clone(),
-      der_x: vec![],
+      der_x: [vec![], vec![]],
       disp_y: String::new(),
       der_y: vec![],
     };
     let Some((g, n_y, t)) = best else {
       return Ok(hit);
     };
-    let (f_y, val_y) = match &t {
+    let (f_y, face) = match &t {
       T::Face(ib, cv, f, py) => {
         hit.status = 1;
         hit.target = Some((*cv, *f, py.xref.clone()));
         hit.disp_y = self.bounds[*ib].disp.clone();
-        (py.f.clone(), py.val.clone())
+        (py.f.clone(), true)
       }
       T::Rigid(p) => {
         hit.status = 2;
         hit.x = Some(p.clone());
-        (Mat::identity(n), vec![])
+        (Mat::identity(n), false)
       }
     };
     if !ders {
@@ -924,34 +921,28 @@ impl InitializedContact {
     let m1 = inverse(&f_y)?.0.matmul(&pr);
     // raytracing: g Dn_x[Test_u], Dn_x = -(I - n_x n_x) F_x^-T Grad_Test_u^T n_x
     let m2 = m1.matmul(&inverse(&px.f)?.0.transposed());
-    let nd = px.val.len();
-    let nt = nd * n;
-    hit.der_x = vec![0.0; nt * n];
-    for i in 0..nd {
-      for c in 0..n {
-        let k = i * n + c;
-        for j in 0..n {
-          let mut v = m1[(j, c)] * px.val[i];
-          if self.kind == ContactKind::Raytracing {
-            v -= g
-              * n_x[c]
-              * (0..n)
-                .map(|r| m2[(j, r)] * px.grad[i + nd * r])
-                .sum::<f64>();
+    // d[j + n c]: m1 (source), -m1 (target); raytracing, of the gradients:
+    // d[j + n c + n n r] = -g n_x[c] m2[j, r]
+    let (mut dv, mut dg) = (vec![0.0; n * n], vec![]);
+    for c in 0..n {
+      for j in 0..n {
+        dv[j + n * c] = m1[(j, c)];
+      }
+    }
+    if self.kind == ContactKind::Raytracing {
+      dg = vec![0.0; n * n * n];
+      for r in 0..n {
+        for c in 0..n {
+          for j in 0..n {
+            dg[j + n * c + n * n * r] = -g * n_x[c] * m2[(j, r)];
           }
-          hit.der_x[k + nt * j] = v;
         }
       }
     }
-    let ny = val_y.len() * n;
-    hit.der_y = vec![0.0; ny * n];
-    for (i, v) in val_y.iter().enumerate() {
-      for c in 0..n {
-        for j in 0..n {
-          hit.der_y[i * n + c + ny * j] = -m1[(j, c)] * v;
-        }
-      }
+    if face {
+      hit.der_y = dv.iter().map(|x| -x).collect();
     }
+    hit.der_x = [dv, dg];
     Ok(hit)
   }
 }

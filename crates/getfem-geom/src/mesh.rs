@@ -409,11 +409,14 @@ impl MeshData {
   /// points_of_convex into g, reusing its storage
   pub fn points_of_convex_into(&self, cv: usize, g: &mut Mat) {
     let c = self.cv(cv);
-    let n = self.dim * c.pts.len();
-    // sized, then the columns copied (a flat_map costs per coordinate)
-    g.refill(&[self.dim, c.pts.len()], std::iter::repeat_n(0.0, n));
-    for (col, &i) in g.data_mut().chunks_exact_mut(self.dim).zip(&c.pts) {
-      col.copy_from_slice(self.point(i));
+    let (d, np) = (self.dim, c.pts.len());
+    // reshaped only if needed: every entry is written below
+    if g.shape() != [d, np] {
+      g.refill(&[d, np], std::iter::repeat_n(0.0, d * np));
+    }
+    // a loop per coordinate: no memcpy call for a few values
+    for (col, &i) in g.data_mut().chunks_exact_mut(d).zip(&c.pts) {
+      col.iter_mut().zip(self.point(i)).for_each(|(o, x)| *o = *x);
     }
   }
 

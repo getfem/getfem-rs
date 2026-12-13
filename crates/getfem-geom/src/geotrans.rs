@@ -259,16 +259,49 @@ impl GeoTrans {
 
   /// Geometric quantities at reference point xref.
   pub fn at(&self, g: &Mat, xref: &[f64]) -> Result<PointGeom> {
+    let mut pg = PointGeom {
+      x: vec![],
+      k: Mat::zeros(&[0, 0]),
+      b: Mat::zeros(&[0, 0]),
+      j: 0.0,
+    };
+    self.at_into(g, xref, &mut pg)?;
+    Ok(pg)
+  }
+
+  /// at, into pg: its point and matrices reused (no allocation for the
+  /// closed forms, N and P <= 3; GetFEM
+  /// geotrans_interpolation_context::set_xref). x = sum_l N_l g_l, K = sum_l
+  /// g_l grad N_l^T, l in order (as transform and Tensor::matmul).
+  pub fn at_into(&self, g: &Mat, xref: &[f64], pg: &mut PointGeom) -> Result<()> {
     self.check_g(g)?;
     self.check_x(xref)?;
-    let k = g.matmul(&self.grad(xref));
-    let (b, j) = pseudo_inverse(&k)?;
-    Ok(PointGeom {
-      x: self.transform(xref, g)?,
-      k,
-      b,
-      j,
-    })
+    let (n, p) = (g.nrows(), self.dim());
+    pg.x.clear();
+    pg.x.resize(n, 0.0);
+    for (l, f) in self.funcs.iter().enumerate() {
+      let a = f.eval(xref);
+      pg.x
+        .iter_mut()
+        .zip(g.col(l))
+        .for_each(|(x, gi)| *x += a * gi);
+    }
+    for m in [&mut pg.k, &mut pg.b] {
+      if m.shape() == [n, p] {
+        m.data_mut().fill(0.0);
+      } else {
+        *m = Mat::zeros(&[n, p]);
+      }
+    }
+    for j in 0..p {
+      let kj = pg.k.col_mut(j);
+      for (l, gl) in self.grad.iter().enumerate() {
+        let d = gl[j].eval(xref);
+        kj.iter_mut().zip(g.col(l)).for_each(|(k, gi)| *k += gi * d);
+      }
+    }
+    pg.j = pinv_into(&pg.k, &mut pg.b)?;
+    Ok(())
   }
 
   /// Real -> reference: damped Newton (Gauss-Newton if codim > 0) on
@@ -277,6 +310,35 @@ impl GeoTrans {
   /// neither on the length unit nor on the aspect ratio. `inside` uses is_in(xref) < eps
   /// (reference space). With `project`, iterates stay in the reference convex.
   pub fn invert(&self, g: &Mat, x: &[f64], eps: f64, project: bool) -> Result<Inverse> {
+    let mut inv = Inverse {
+      xref: vec![],
+      converged: false,
+      inside: false,
+      residual: 0.0,
+    };
+    self.invert_into(
+      g,
+      x,
+      eps,
+      project,
+      &mut GeotransInvConvex::default(),
+      &mut inv,
+    )?;
+    Ok(inv)
+  }
+
+  /// invert, into inv, with the work vectors and matrices of gic (kept
+  /// across inversions: no allocation per iteration; GetFEM
+  /// geotrans_inv_convex)
+  pub fn invert_into(
+    &self,
+    g: &Mat,
+    x: &[f64],
+    eps: f64,
+    project: bool,
+    gic: &mut GeotransInvConvex,
+    inv: &mut Inverse,
+  ) -> Result<()> {
     self.check_g(g)?;
     if x.len() != g.nrows() {
       return Err(Error::InvalidArgument(format!(
@@ -288,70 +350,48 @@ impl GeoTrans {
     let len = element_extent(g);
     // nodes and point relative to the first node: the inversion does not
     // depend on the element position (rounding grows with |x|)
-    let (grel, xrel) = relative_to_first_node(g, x);
-    let resid = |xref: &[f64]| -> Result<(Vec<f64>, f64)> {
-      let d: Vec<f64> = self
-        .transform_rel(xref, &grel)
-        .iter()
-        .zip(&xrel)
-        .map(|(a, b)| a - b)
-        .collect();
-      let r = d.iter().map(|v| v * v).sum::<f64>().sqrt() / len;
-      Ok((d, r))
-    };
-    // B^T d: Newton (Gauss-Newton) step in reference space
-    let bt = |b: &Mat, d: &[f64]| -> Vec<f64> {
-      (0..self.dim())
-        .map(|j| (0..grel.nrows()).map(|i| b[(i, j)] * d[i]).sum())
-        .collect()
-    };
-    let norm = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    relative_to_first_node_into(g, x, &mut gic.grel, &mut gic.xrel);
+    let w = gic;
+    let xref = &mut inv.xref;
     // affine: xref = x0ref + B^T xrel (xrel relative to the first node),
     // exact (GetFEM invert_lin; least squares in codimension > 0)
     if self.linear && !project {
       let x0ref = &self.geometric_nodes()[0];
-      if let Ok((b, _)) = pseudo_inverse(&self.k_rel(x0ref, &grel)) {
-        let xref: Vec<f64> = x0ref
-          .iter()
-          .zip(bt(&b, &xrel))
-          .map(|(a, s)| a + s)
-          .collect();
-        let (_, res) = resid(&xref)?;
-        let inside = self.cvr.is_in(&xref)? <= eps;
-        return Ok(Inverse {
-          xref,
-          converged: res <= 1e3 * eps,
-          inside,
-          residual: res,
-        });
+      self.k_rel_into(x0ref, &w.grel, &mut w.k);
+      if pinv_into(&w.k, &mut w.b).is_ok() {
+        bt_into(&w.b, &w.xrel, &mut w.dx);
+        xref.clear();
+        xref.extend(x0ref.iter().zip(&w.dx).map(|(a, s)| a + s));
+        let res = self.resid_into(xref, w, len);
+        inv.inside = self.cvr.is_in(xref)? <= eps;
+        inv.converged = res <= 1e3 * eps;
+        inv.residual = res;
+        return Ok(());
       }
     }
     // start: nearest node, or linearization through the direction points
-    let mut xref = self.initial_guess(&grel, &xrel)?;
+    let start = self.initial_guess(&w.grel, &w.xrel)?;
+    xref.clear();
+    xref.extend_from_slice(&start);
     if project {
-      self.cvr.project_into(&mut xref)?;
+      self.cvr.project_into(xref)?;
     }
     // iterates stay within the reference box enlarged by its size: far outside,
     // high-degree bases lose all accuracy (thin curved elements)
-    let (lo, hi): (Vec<f64>, Vec<f64>) = (0..self.dim())
-      .map(|k| {
-        let (a, b) = self
-          .geometric_nodes()
-          .iter()
-          .fold((f64::MAX, f64::MIN), |(a, b), noderef| {
-            (a.min(noderef[k]), b.max(noderef[k]))
-          });
-        (a - (b - a), b + (b - a))
-      })
-      .unzip();
-    let clamp = |ptref: &mut [f64]| {
-      ptref
-        .iter_mut()
-        .zip(lo.iter().zip(&hi))
-        .for_each(|(v, (a, b))| *v = v.clamp(*a, *b))
-    };
-    clamp(&mut xref);
-    let (mut d, mut res) = resid(&xref)?;
+    w.lo.clear();
+    w.hi.clear();
+    for k in 0..self.dim() {
+      let (a, b) = self
+        .geometric_nodes()
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(a, b), noderef| {
+          (a.min(noderef[k]), b.max(noderef[k]))
+        });
+      w.lo.push(a - (b - a));
+      w.hi.push(b + (b - a));
+    }
+    clamp(xref, &w.lo, &w.hi);
+    let mut res = self.resid_into(xref, w, len);
     // converged when the Newton step is below eps in reference space (scale
     // and anisotropy free) and the point is on the element (real residual)
     let mut step_norm = f64::INFINITY;
@@ -361,23 +401,26 @@ impl GeoTrans {
       if res <= 64.0 * f64::EPSILON {
         break;
       }
-      let b = match pseudo_inverse(&self.k_rel(&xref, &grel)) {
-        Ok((b, _)) => b,
+      self.k_rel_into(xref, &w.grel, &mut w.k);
+      match pinv_into(&w.k, &mut w.b) {
+        Ok(_) => {}
         Err(Error::Singular) => break,
         Err(e) => return Err(e),
-      };
-      let dx = bt(&b, &d);
-      step_norm = norm(&dx);
+      }
+      bt_into(&w.b, &w.d, &mut w.dx);
+      step_norm = norm_inf(&w.dx);
       if step_norm <= eps {
         // the last (quadratically small) step still improves the point
-        let mut xnref: Vec<f64> = xref.iter().zip(&dx).map(|(a, s)| a - s).collect();
+        w.xn.clear();
+        w.xn.extend(xref.iter().zip(&w.dx).map(|(a, s)| a - s));
         if project {
-          self.cvr.project_into(&mut xnref)?;
+          self.cvr.project_into(&mut w.xn)?;
         }
-        clamp(&mut xnref);
-        let (_, rn) = resid(&xnref)?;
+        clamp(&mut w.xn, &w.lo, &w.hi);
+        let rn = self.resid_trial(w, len);
         if rn <= res {
-          (xref, res) = (xnref, rn);
+          std::mem::swap(xref, &mut w.xn);
+          res = rn;
         }
         break;
       }
@@ -387,14 +430,23 @@ impl GeoTrans {
       let mut factor = 1.0;
       let mut accepted = false;
       while factor > 1e-12 {
-        let mut xnref: Vec<f64> = xref.iter().zip(&dx).map(|(a, s)| a - factor * s).collect();
+        w.xn.clear();
+        w.xn
+          .extend(xref.iter().zip(&w.dx).map(|(a, s)| a - factor * s));
         if project {
-          self.cvr.project_into(&mut xnref)?;
+          self.cvr.project_into(&mut w.xn)?;
         }
-        clamp(&mut xnref);
-        let (dn, rn) = resid(&xnref)?;
-        if rn < res || norm(&bt(&b, &dn)) < (1.0 - 0.25 * factor) * step_norm {
-          (xref, d, res, accepted) = (xnref, dn, rn, true);
+        clamp(&mut w.xn, &w.lo, &w.hi);
+        let rn = self.resid_trial(w, len);
+        let shorter = |w: &mut GeotransInvConvex| {
+          bt_into(&w.b, &w.dn, &mut w.st);
+          norm_inf(&w.st) < (1.0 - 0.25 * factor) * step_norm
+        };
+        if rn < res || shorter(w) {
+          std::mem::swap(xref, &mut w.xn);
+          std::mem::swap(&mut w.d, &mut w.dn);
+          res = rn;
+          accepted = true;
           break;
         }
         factor *= 0.5;
@@ -405,31 +457,60 @@ impl GeoTrans {
     }
     // at round-off level nothing more can be gained (thin elements: the
     // reference accuracy is limited to about machine eps * aspect ratio)
-    let converged = res <= 1e3 * eps && (step_norm <= eps || res <= 64.0 * f64::EPSILON);
-    let inside = self.cvr.is_in(&xref)? <= eps;
-    Ok(Inverse {
-      xref,
-      converged,
-      inside,
-      residual: res,
-    })
+    inv.converged = res <= 1e3 * eps && (step_norm <= eps || res <= 64.0 * f64::EPSILON);
+    inv.inside = self.cvr.is_in(xref)? <= eps;
+    inv.residual = res;
+    Ok(())
+  }
+
+  /// d = X(xref) - x (relative to the first node, into w.d) and |d| / len
+  fn resid_into(&self, xref: &[f64], w: &mut GeotransInvConvex, len: f64) -> f64 {
+    self.transform_rel_into(xref, &w.grel, &mut w.d);
+    w.d.iter_mut().zip(&w.xrel).for_each(|(a, b)| *a -= b);
+    w.d.iter().map(|v| v * v).sum::<f64>().sqrt() / len
+  }
+
+  /// resid_into at the trial point w.xn, into w.dn
+  fn resid_trial(&self, w: &mut GeotransInvConvex, len: f64) -> f64 {
+    self.transform_rel_into(&w.xn, &w.grel, &mut w.dn);
+    w.dn.iter_mut().zip(&w.xrel).for_each(|(a, b)| *a -= b);
+    w.dn.iter().map(|v| v * v).sum::<f64>().sqrt() / len
   }
 
   /// X(xref) - g_0 = sum over j >= 1 of N_j(xref) (g_j - g_0) (partition of
   /// unity), with grel the nodes 1.. relative to node 0 (relative_to_first_node)
   fn transform_rel(&self, xref: &[f64], grel: &Mat) -> Vec<f64> {
-    let mut prel = vec![0.0; grel.nrows()];
+    let mut prel = vec![];
+    self.transform_rel_into(xref, grel, &mut prel);
+    prel
+  }
+
+  /// transform_rel into prel
+  fn transform_rel_into(&self, xref: &[f64], grel: &Mat, prel: &mut Vec<f64>) {
+    prel.clear();
+    prel.resize(grel.nrows(), 0.0);
     for (gj, f) in grel.data().chunks(grel.nrows()).zip(&self.funcs[1..]) {
       let a = f.eval(xref);
       prel.iter_mut().zip(gj).for_each(|(pi, gi)| *pi += a * gi);
     }
-    prel
   }
 
   /// K = sum over j >= 1 of (g_j - g_0) grad N_j(xref)^T (the gradients sum
   /// to 0), grel the nodes 1.. relative to node 0 (relative_to_first_node)
   pub(crate) fn k_rel(&self, xref: &[f64], grel: &Mat) -> Mat {
-    let mut k = Mat::zeros(&[grel.nrows(), self.dim()]);
+    let mut k = Mat::zeros(&[0, 0]);
+    self.k_rel_into(xref, grel, &mut k);
+    k
+  }
+
+  /// k_rel into k (reused if of its shape)
+  fn k_rel_into(&self, xref: &[f64], grel: &Mat, k: &mut Mat) {
+    let shape = [grel.nrows(), self.dim()];
+    if k.shape() == shape {
+      k.data_mut().fill(0.0);
+    } else {
+      *k = Mat::zeros(&shape);
+    }
     for (gj, dj) in grel.data().chunks(grel.nrows()).zip(&self.grad[1..]) {
       for (c, d) in dj.iter().enumerate() {
         let d = d.eval(xref);
@@ -439,7 +520,6 @@ impl GeoTrans {
           .for_each(|(kc, gc)| *kc += gc * d);
       }
     }
-    k
   }
 
   /// grel, xrel relative to the first node (relative_to_first_node)
@@ -543,13 +623,77 @@ pub struct Inverse {
 /// the nodes 1.. of G (N x (nb_points - 1)) and the point x relative to
 /// the first node of G, the origin
 pub fn relative_to_first_node(g: &Mat, x: &[f64]) -> (Mat, Vec<f64>) {
+  let (mut grel, mut xrel) = (Mat::zeros(&[0, 0]), vec![]);
+  relative_to_first_node_into(g, x, &mut grel, &mut xrel);
+  (grel, xrel)
+}
+
+/// relative_to_first_node into grel (reused if of its shape) and xrel
+fn relative_to_first_node_into(g: &Mat, x: &[f64], grel: &mut Mat, xrel: &mut Vec<f64>) {
   let (n, g0) = (g.nrows(), g.col(0));
-  let mut grel = Vec::with_capacity(g.len() - n);
-  for gj in g.data()[n..].chunks(n) {
-    grel.extend(gj.iter().zip(g0).map(|(a, b)| a - b));
+  let shape = [n, g.ncols() - 1];
+  if grel.shape() != shape {
+    *grel = Mat::zeros(&shape);
   }
-  let grel = Mat::from_data(&[n, g.ncols() - 1], grel).unwrap();
-  (grel, x.iter().zip(g0).map(|(a, b)| a - b).collect())
+  for (o, gj) in grel.data_mut().chunks_mut(n).zip(g.data()[n..].chunks(n)) {
+    o.iter_mut()
+      .zip(gj.iter().zip(g0))
+      .for_each(|(o, (a, b))| *o = a - b);
+  }
+  xrel.clear();
+  xrel.extend(x.iter().zip(g0).map(|(a, b)| a - b));
+}
+
+/// The work vectors and matrices of inversions (GeoTrans::invert_into;
+/// GetFEM geotrans_inv_convex): kept across inversions
+#[derive(Clone, Debug, Default)]
+pub struct GeotransInvConvex {
+  grel: Mat,
+  xrel: Vec<f64>,
+  k: Mat,
+  b: Mat,
+  d: Vec<f64>,
+  dn: Vec<f64>,
+  dx: Vec<f64>,
+  st: Vec<f64>,
+  xn: Vec<f64>,
+  lo: Vec<f64>,
+  hi: Vec<f64>,
+}
+
+/// B (n x p) and J of K: the closed forms of pseudo_inverse in place (b
+/// reused if of its shape), else pseudo_inverse
+fn pinv_into(k: &Mat, b: &mut Mat) -> Result<f64> {
+  let (n, p) = (k.nrows(), k.ncols());
+  if (n == p && n <= 3) || (n != p && p <= 3) {
+    if b.shape() != [n, p] {
+      *b = Mat::zeros(&[n, p]);
+    }
+    pseudo_inverse_small(k.data(), n, p, b.data_mut())
+  } else {
+    let (bb, j) = pseudo_inverse(k)?;
+    *b = bb;
+    Ok(j)
+  }
+}
+
+/// B^T d (the Newton step in reference space) into out
+fn bt_into(b: &Mat, d: &[f64], out: &mut Vec<f64>) {
+  out.clear();
+  out.extend((0..b.ncols()).map(|j| (0..b.nrows()).map(|i| b[(i, j)] * d[i]).sum::<f64>()));
+}
+
+/// the largest absolute entry
+fn norm_inf(v: &[f64]) -> f64 {
+  v.iter().fold(0.0f64, |m, x| m.max(x.abs()))
+}
+
+/// each coordinate into [lo, hi]
+fn clamp(ptref: &mut [f64], lo: &[f64], hi: &[f64]) {
+  ptref
+    .iter_mut()
+    .zip(lo.iter().zip(hi))
+    .for_each(|(v, (a, b))| *v = v.clamp(*a, *b))
 }
 
 /// Largest extent of the node cloud (characteristic length).

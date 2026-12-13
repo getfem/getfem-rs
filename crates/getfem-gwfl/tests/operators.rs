@@ -407,3 +407,14 @@ fn expm_degrees() {
     }
   }
 }
+
+/// a nonlinear operator under a name in use (a built-in or one added
+/// before): refused
+#[test]
+fn operator_names_in_use_refused() {
+  let mut ops = Operators::default();
+  let norm = BUILTINS.iter().find(|b| b.name() == "Norm").unwrap();
+  assert!(ops.insert("Norm", std::sync::Arc::new(*norm)).is_err());
+  assert!(ops.insert("My_norm", std::sync::Arc::new(*norm)).is_ok());
+  assert!(ops.insert("My_norm", std::sync::Arc::new(*norm)).is_err());
+}

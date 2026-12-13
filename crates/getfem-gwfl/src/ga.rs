@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use getfem_fem::precomp::GeoPrecomp;
-use getfem_geom::geotrans::{PGeoTrans, compute_K_matrix, pseudo_inverse_small};
+use getfem_geom::geotrans::{PGeoTrans, compute_K_matrix, lu_det, pseudo_inverse_small};
 use getfem_linalg::tensor::Mat;
 use getfem_xsmm::{Gemm, GemmShape};
 
@@ -18,10 +18,13 @@ use crate::operators::NonlinearOperator;
 use crate::semantic::{Der, Src, Tree, Ty};
 use crate::{Error, Result};
 
-mod fuse;
+mod factor;
 pub(crate) mod rewrite;
 #[cfg(test)]
-pub(crate) use fuse::{NO_FUSE, TEST_GEMM_MIN};
+pub(crate) use factor::NO_FACTOR;
+#[cfg(test)]
+#[cfg(test)]
+pub(crate) use factor::TEST_GEMM_MIN;
 
 /// index of a tensor of an instruction set
 pub(crate) type TensorId = u32;
@@ -55,6 +58,9 @@ pub(crate) enum Instruction {
   Func1 { t: u32, a: u32, f: u32 },
   /// a nonlinear operator (value or derivative) of a (and b)
   Nonlin { t: u32, a: u32, b: u32, op: u32 },
+  /// the value of a built-in operator called directly (operators::BUILTINS
+  /// index | size n << 8), of a (and b; NONE: none)
+  BuiltinValue { t: u32, a: u32, b: u32, f: u32 },
   /// t = a (GetFEM's copy_tensor)
   Copy { t: u32, a: u32 },
   /// t += a (the blocks of the condensation)
@@ -63,12 +69,8 @@ pub(crate) enum Instruction {
   /// ga_instruction_condensation_sub): K'_QJ = K_QQ^-1 K_QJ, R'_Q =
   /// K_QQ^-1 R_Q / weight, written to the outputs
   Condense { c: u32 },
-  /// t = -K_IQ K'_QJ of correction k (GetFEM condensation_super_K)
-  CondenseK { t: u32, k: u32 },
   /// t = -K_IQ R'_Q of correction k (GetFEM condensation_super_R)
   CondenseR { t: u32, k: u32 },
-  /// point: t times the weight on the condensed right-hand side
-  CondVecAssemblyPt { t: u32, v: u32 },
   /// trace over the last two proper indices, of size n
   Trace { t: u32, a: u32, n: u32 },
   /// divergence of variable v (qdim = N), of its test functions
@@ -119,15 +121,19 @@ pub(crate) enum Instruction {
   /// NONE: neighbor element)
   TransCall { tr: u32, y: u32 },
   InterpX { t: u32, tr: u32 },
-  /// point: derivative of the target of contact transformation tr, tests
-  /// of v
-  TransDer { t: u32, tr: u32, v: u32 },
+  /// point: the coefficients of the derivative of the target of contact
+  /// transformation tr w.r.t. v, of the values (part 0) or the gradients
+  /// (part 1) of its tests (rewrite::derivatives)
+  TransDer { t: u32, tr: u32, v: u32, part: u32 },
   InterpNormal { t: u32, tr: u32 },
   /// point: K (b = 0) or B (b = 1) of the target element
   InterpElt { t: u32, tr: u32, b: u32 },
   /// point: variable v (or its tests) on the target element, der: Val, Grad,
   /// Hess, Div
   InterpField { t: u32, v: u32, der: u8, test: u8 },
+  /// the base of an interpolated variable at the target point (der 0, 1, 2:
+  /// values, gradients, Hessians; factored test functions)
+  InterpBase { z: u32, v: u32, der: u8 },
   /// point: the next len instructions where the status of tr is st (NONE:
   /// not 0), else t = 0 (GetFEM ga_instruction_interpolate_filter)
   Filter { t: u32, tr: u32, st: u32, len: u32 },
@@ -179,187 +185,178 @@ pub(crate) enum Instruction {
   Spec2Tmult { t: u32, a: u32, b: u32 },
   /// matrix assembly of t (test functions of v1, v2), element matrix e
   MatAssembly { t: u32, v1: u32, v2: u32, e: u32 },
-  /// vectorized test functions (qdim of v > 1): only the nonzeros written
-  /// (the tensor is zero from its layout); sparsity 1, 2
-  CopyVectValBase { t: u32, z: u32, v: u32 },
-  CopyVectGradBase { t: u32, z: u32, v: u32 },
-  /// GetFEM's contraction_opt1_1 (both of sparsity 1, result of sparsity
-  /// 10), opt0_1 (b of sparsity 1), opt0_2, opt2_0 (b, a of sparsity 2;
-  /// nq = n | q << 16)
-  ContractionOpt11 { t: u32, a: u32, b: u32, nn: u32 },
-  ContractionOpt01 { t: u32, a: u32, b: u32, nn: u32 },
-  ContractionOpt02 { t: u32, a: u32, b: u32, nq: u32 },
-  ContractionOpt20 { t: u32, a: u32, b: u32, nq: u32 },
-  /// GetFEM's contraction_opt2_2: a, b of sparsity 2 fully contracted, the
-  /// result of sparsity 10 (one scalar block, on each component)
-  ContractionOpt22 { t: u32, a: u32, b: u32, nq: u32 },
-  /// matrix assembly of a t of sparsity 10: one scalar block, scattered
-  /// on each component (matrix_assembly_standard_vector_opt10)
-  MatAssemblyOpt10 { t: u32, v1: u32, v2: u32, e: u32 },
-  /// matrix assembly fused over the points of the element (fuse.rs)
-  FusedAssembly { f: u32 },
+  /// point: the factored vector term factored[f], Z C (C the
+  /// coefficients of the unit directions of the test function)
+  FactoredVec { f: u32 },
+  /// point: the factored matrix term factored[f], Z1 A Z2^T
+  FactoredMat { f: u32 },
+}
+
+/// What an instruction writes and reads: its result (none for the
+/// assemblies), the tensors it reads (NONE and fields that are not tensors
+/// may appear; the components of CMatrix are in InstructionSet::reads), and
+/// whether it is pure: computed from its arguments only (no point, element
+/// or workspace data, nothing else written), so executable at compile time
+/// on constants
+pub(crate) struct Effects {
+  pub out: Option<TensorId>,
+  pub args: Vec<TensorId>,
+  pub pure: bool,
 }
 
 impl Instruction {
-  /// the tensor written (none for the assembly instructions)
-  pub fn out(&self) -> Option<TensorId> {
+  /// the effects of every kind, without a default: a new kind states its
+  /// own
+  pub fn effects(&self) -> Effects {
+    use Instruction as I;
+    let e = |out, args, pure| Effects { out, args, pure };
     match *self {
-      Instruction::X { t, .. }
-      | Instruction::XComp { t, .. }
-      | Instruction::Add { t, .. }
-      | Instruction::Sub { t, .. }
-      | Instruction::ScalarMult { t, .. }
-      | Instruction::ScalarDiv { t, .. }
-      | Instruction::SimpleTmult { t, .. }
-      | Instruction::Contraction { t, .. }
-      | Instruction::MatrixMult { t, .. }
-      | Instruction::Func1 { t, .. }
-      | Instruction::Nonlin { t, .. }
-      | Instruction::Copy { t, .. }
-      | Instruction::AddTo { t, .. }
-      | Instruction::CondenseK { t, .. }
-      | Instruction::CondenseR { t, .. }
-      | Instruction::Trace { t, .. }
-      | Instruction::Diverg { t, .. }
-      | Instruction::CopyDivergBase { t, .. }
-      | Instruction::Gather { t, .. }
-      | Instruction::Func2 { t, .. }
-      | Instruction::FuncExpr { t, .. }
-      | Instruction::FuncNative { t, .. }
-      | Instruction::CMatrix { t, .. }
-      | Instruction::CMatrixTests { t, .. }
-      | Instruction::DotMult { t, .. }
-      | Instruction::DotDiv { t, .. }
-      | Instruction::DotMultSpec { t, .. }
-      | Instruction::Sym { t, .. }
-      | Instruction::Skew { t, .. }
-      | Instruction::Deviator { t, .. }
-      | Instruction::SwapInd { t, .. }
-      | Instruction::IndMoveLast { t, .. }
-      | Instruction::Contract11 { t, .. }
-      | Instruction::Contract21 { t, .. }
-      | Instruction::Cross { t, .. }
-      | Instruction::CrossTf { t, .. }
-      | Instruction::EltSize { t, .. }
-      | Instruction::Hess { t, .. }
-      | Instruction::CopyHessBase { t, .. }
-      | Instruction::ImVal { t, .. }
-      | Instruction::InterpX { t, .. }
-      | Instruction::TransDer { t, .. }
-      | Instruction::InterpNormal { t, .. }
-      | Instruction::InterpElt { t, .. }
-      | Instruction::InterpField { t, .. }
-      | Instruction::Filter { t, .. }
-      | Instruction::ElemCoef { t, .. }
-      | Instruction::ElemTest { t, .. }
-      | Instruction::EltK { t, .. }
-      | Instruction::EltB { t, .. }
-      | Instruction::EltCurvature { t, .. }
-      | Instruction::Val { t, .. }
-      | Instruction::Grad { t, .. }
-      | Instruction::CopyValBase { t, .. }
-      | Instruction::CopyGradBase { t, .. }
-      | Instruction::Normal { t, .. }
-      | Instruction::Transpose { t, .. }
-      | Instruction::SpecContraction { t, .. }
-      | Instruction::Spec2Contraction { t, .. }
-      | Instruction::MatrixMultSpec { t, .. }
-      | Instruction::MatrixMultSpec2 { t, .. }
-      | Instruction::SpecTmult { t, .. }
-      | Instruction::Spec2Tmult { t, .. }
-      | Instruction::CopyVectValBase { t, .. }
-      | Instruction::CopyVectGradBase { t, .. }
-      | Instruction::ContractionOpt11 { t, .. }
-      | Instruction::ContractionOpt01 { t, .. }
-      | Instruction::ContractionOpt02 { t, .. }
-      | Instruction::ContractionOpt20 { t, .. }
-      | Instruction::ContractionOpt22 { t, .. } => Some(t),
-      Instruction::HessBase { z, .. }
-      | Instruction::ValBase { z, .. }
-      | Instruction::GradBase { z, .. }
-      | Instruction::XfemBase { z, .. } => Some(z),
-      Instruction::EltTrans { m, .. } => Some(m),
-      Instruction::SliceDofs { c, .. } => Some(c),
-      _ => None,
+      I::AddToCoeff { a } => e(None, vec![a], false),
+      I::X { t } => e(Some(t), vec![], false),
+      I::XComp { t, .. } => e(Some(t), vec![], false),
+      I::Add { t, a, b } => e(Some(t), vec![a, b], true),
+      I::Sub { t, a, b } => e(Some(t), vec![a, b], true),
+      I::ScalarMult { t, a, c } => e(Some(t), vec![a, c], true),
+      I::ScalarDiv { t, a, c } => e(Some(t), vec![a, c], true),
+      I::SimpleTmult { t, a, b } => e(Some(t), vec![a, b], true),
+      I::Contraction { t, a, b, .. } => e(Some(t), vec![a, b], true),
+      I::MatrixMult { t, a, b, .. } => e(Some(t), vec![a, b], true),
+      I::Func1 { t, a, .. } => e(Some(t), vec![a], true),
+      I::Nonlin { t, a, b, .. } | I::BuiltinValue { t, a, b, .. } => e(Some(t), vec![a, b], true),
+      I::Copy { t, a } => e(Some(t), vec![a], true),
+      I::AddTo { t, a } => e(Some(t), vec![t, a], false),
+      I::Condense { .. } => e(None, vec![], false),
+      I::CondenseR { t, .. } => e(Some(t), vec![], false),
+      I::Trace { t, a, .. } => e(Some(t), vec![a], true),
+      I::Diverg { t, z, c, .. } => e(Some(t), vec![z, c], false),
+      I::CopyDivergBase { t, z, .. } => e(Some(t), vec![z], false),
+      // the map: compile-time data of the set
+      I::Gather { t, a, .. } => e(Some(t), vec![a], true),
+      I::Func2 { t, a, b, .. } => e(Some(t), vec![a, b], true),
+      I::FuncExpr { t, a, b, .. } => e(Some(t), vec![a, b], false),
+      I::FuncNative { t, a, b, .. } => e(Some(t), vec![a, b], false),
+      I::CMatrix { t, .. } => e(Some(t), vec![], false),
+      I::CMatrixTests { t, .. } => e(Some(t), vec![], false),
+      I::DotMult { t, a, b } => e(Some(t), vec![a, b], true),
+      I::DotDiv { t, a, b } => e(Some(t), vec![a, b], true),
+      I::DotMultSpec { t, a, b } => e(Some(t), vec![a, b], true),
+      I::Sym { t, a, .. } => e(Some(t), vec![a], true),
+      I::Skew { t, a, .. } => e(Some(t), vec![a], true),
+      I::Deviator { t, a, .. } => e(Some(t), vec![a], true),
+      I::SwapInd { t, a, .. } => e(Some(t), vec![a], true),
+      I::IndMoveLast { t, a, .. } => e(Some(t), vec![a], true),
+      I::Contract11 { t, a, .. } => e(Some(t), vec![a], true),
+      I::Contract21 { t, a, b, .. } => e(Some(t), vec![a, b], true),
+      I::Cross { t, a, b } => e(Some(t), vec![a, b], true),
+      I::CrossTf { t, a, b, .. } => e(Some(t), vec![a, b], false),
+      I::EltSize { t } => e(Some(t), vec![], false),
+      I::HessBase { z, .. } => e(Some(z), vec![], false),
+      I::Hess { t, z, c, .. } => e(Some(t), vec![z, c], false),
+      I::CopyHessBase { t, z, .. } => e(Some(t), vec![z], false),
+      I::ImVal { t, .. } => e(Some(t), vec![], false),
+      I::TransCall { y, .. } => e(None, vec![y], false),
+      I::InterpX { t, .. } => e(Some(t), vec![], false),
+      I::TransDer { t, .. } => e(Some(t), vec![], false),
+      I::InterpNormal { t, .. } => e(Some(t), vec![], false),
+      I::InterpElt { t, .. } => e(Some(t), vec![], false),
+      I::InterpField { t, .. } => e(Some(t), vec![], false),
+      I::InterpBase { z, .. } => e(Some(z), vec![], false),
+      I::Filter { t, .. } => e(Some(t), vec![], false),
+      I::EltTrans { m, .. } => e(Some(m), vec![], false),
+      I::ElemCoef { t, m, c } => e(Some(t), vec![m, c], false),
+      I::ElemTest { t, a, m, .. } => e(Some(t), vec![a, m], false),
+      I::PointValue { a } => e(None, vec![a], false),
+      I::VecAssemblyPt { t, .. } => e(None, vec![t], false),
+      I::MatAssemblyPt { t, .. } => e(None, vec![t], false),
+      I::EltK { t } => e(Some(t), vec![], false),
+      I::EltB { t } => e(Some(t), vec![], false),
+      I::EltCurvature { t } => e(Some(t), vec![], false),
+      I::SliceDofs { c, .. } => e(Some(c), vec![], false),
+      I::ValBase { z, .. } => e(Some(z), vec![], false),
+      I::GradBase { z, .. } => e(Some(z), vec![], false),
+      I::XfemBase { z, .. } => e(Some(z), vec![], false),
+      I::Val { t, z, c, .. } => e(Some(t), vec![z, c], false),
+      I::Grad { t, z, c, .. } => e(Some(t), vec![z, c], false),
+      I::CopyValBase { t, z, .. } => e(Some(t), vec![z], false),
+      I::CopyGradBase { t, z, .. } => e(Some(t), vec![z], false),
+      I::Normal { t } => e(Some(t), vec![], false),
+      I::Transpose { t, a, .. } => e(Some(t), vec![a], true),
+      I::VecAssembly { t, .. } => e(None, vec![t], false),
+      I::SpecContraction { t, a, b, .. } => e(Some(t), vec![a, b], true),
+      I::Spec2Contraction { t, a, b, .. } => e(Some(t), vec![a, b], true),
+      I::MatrixMultSpec { t, a, b, .. } => e(Some(t), vec![a, b], true),
+      I::MatrixMultSpec2 { t, a, b, .. } => e(Some(t), vec![a, b], true),
+      I::SpecTmult { t, a, b, .. } => e(Some(t), vec![a, b], true),
+      I::Spec2Tmult { t, a, b } => e(Some(t), vec![a, b], true),
+      I::MatAssembly { t, .. } => e(None, vec![t], false),
+      // their tensors in InstructionSet::reads
+      I::FactoredVec { .. } => e(None, vec![], false),
+      I::FactoredMat { .. } => e(None, vec![], false),
     }
   }
 
-  /// the tensors read (a superset: NONE and fields that are not tensors
-  /// may appear; the components of CMatrix are in InstructionSet::reads)
-  fn tensor_args(&self) -> Vec<TensorId> {
+  /// the tensor written
+  /// the result and two operands of a scaling, sum or product (see
+  /// InstructionSet::unscaled)
+  fn tensors(&self) -> (TensorId, TensorId, TensorId) {
+    use Instruction as I;
     match *self {
-      Instruction::AddToCoeff { a, .. }
-      | Instruction::Func1 { a, .. }
-      | Instruction::Copy { a, .. }
-      | Instruction::Trace { a, .. }
-      | Instruction::Gather { a, .. }
-      | Instruction::Sym { a, .. }
-      | Instruction::Skew { a, .. }
-      | Instruction::Deviator { a, .. }
-      | Instruction::SwapInd { a, .. }
-      | Instruction::IndMoveLast { a, .. }
-      | Instruction::Contract11 { a, .. }
-      | Instruction::PointValue { a, .. }
-      | Instruction::Transpose { a, .. } => vec![a],
-      Instruction::Add { a, b, .. }
-      | Instruction::Sub { a, b, .. }
-      | Instruction::SimpleTmult { a, b, .. }
-      | Instruction::Contraction { a, b, .. }
-      | Instruction::MatrixMult { a, b, .. }
-      | Instruction::Nonlin { a, b, .. }
-      | Instruction::Func2 { a, b, .. }
-      | Instruction::FuncExpr { a, b, .. }
-      | Instruction::FuncNative { a, b, .. }
-      | Instruction::DotMult { a, b, .. }
-      | Instruction::DotDiv { a, b, .. }
-      | Instruction::DotMultSpec { a, b, .. }
-      | Instruction::Contract21 { a, b, .. }
-      | Instruction::Cross { a, b, .. }
-      | Instruction::CrossTf { a, b, .. }
-      | Instruction::SpecContraction { a, b, .. }
-      | Instruction::Spec2Contraction { a, b, .. }
-      | Instruction::MatrixMultSpec { a, b, .. }
-      | Instruction::MatrixMultSpec2 { a, b, .. }
-      | Instruction::SpecTmult { a, b, .. }
-      | Instruction::Spec2Tmult { a, b, .. }
-      | Instruction::ContractionOpt11 { a, b, .. }
-      | Instruction::ContractionOpt01 { a, b, .. }
-      | Instruction::ContractionOpt02 { a, b, .. }
-      | Instruction::ContractionOpt20 { a, b, .. }
-      | Instruction::ContractionOpt22 { a, b, .. } => vec![a, b],
-      Instruction::ScalarMult { a, c, .. } | Instruction::ScalarDiv { a, c, .. } => vec![a, c],
-      Instruction::AddTo { t, a } => vec![t, a],
-      Instruction::CondVecAssemblyPt { t, .. } => vec![t],
-      Instruction::Diverg { z, c, .. }
-      | Instruction::Hess { z, c, .. }
-      | Instruction::Val { z, c, .. }
-      | Instruction::Grad { z, c, .. } => vec![z, c],
-      Instruction::CopyDivergBase { z, .. }
-      | Instruction::CopyHessBase { z, .. }
-      | Instruction::CopyValBase { z, .. }
-      | Instruction::CopyGradBase { z, .. }
-      | Instruction::CopyVectValBase { z, .. }
-      | Instruction::CopyVectGradBase { z, .. } => vec![z],
-      Instruction::TransCall { y, .. } => vec![y],
-      Instruction::ElemCoef { m, c, .. } => vec![m, c],
-      Instruction::ElemTest { a, m, .. } => vec![a, m],
-      Instruction::VecAssemblyPt { t, .. }
-      | Instruction::MatAssemblyPt { t, .. }
-      | Instruction::VecAssembly { t, .. }
-      | Instruction::MatAssembly { t, .. }
-      | Instruction::MatAssemblyOpt10 { t, .. } => vec![t],
-      _ => vec![],
+      I::ScalarMult { t, a, c } | I::ScalarDiv { t, a, c } => (t, a, c),
+      I::Add { t, a, b }
+      | I::Sub { t, a, b }
+      | I::SimpleTmult { t, a, b }
+      | I::Contraction { t, a, b, .. }
+      | I::MatrixMult { t, a, b, .. }
+      | I::DotMult { t, a, b }
+      | I::DotMultSpec { t, a, b }
+      | I::SpecContraction { t, a, b, .. }
+      | I::Spec2Contraction { t, a, b, .. }
+      | I::SpecTmult { t, a, b, .. }
+      | I::Spec2Tmult { t, a, b } => (t, a, b),
+      _ => unreachable!("not a scaling, sum or product"),
     }
+  }
+
+  /// the same with result t and operands a, b
+  fn with_tensors(self, t: TensorId, a: TensorId, b: TensorId) -> Self {
+    use Instruction as I;
+    match self {
+      I::ScalarMult { .. } => I::ScalarMult { t, a, c: b },
+      I::ScalarDiv { .. } => I::ScalarDiv { t, a, c: b },
+      I::Add { .. } => I::Add { t, a, b },
+      I::Sub { .. } => I::Sub { t, a, b },
+      I::SimpleTmult { .. } => I::SimpleTmult { t, a, b },
+      I::Contraction { i, .. } => I::Contraction { t, a, b, i },
+      I::MatrixMult { j, .. } => I::MatrixMult { t, a, b, j },
+      I::DotMult { .. } => I::DotMult { t, a, b },
+      I::DotMultSpec { .. } => I::DotMultSpec { t, a, b },
+      I::SpecContraction { nn, .. } => I::SpecContraction { t, a, b, nn },
+      I::Spec2Contraction { nn, .. } => I::Spec2Contraction { t, a, b, nn },
+      I::SpecTmult { ij, .. } => I::SpecTmult { t, a, b, ij },
+      I::Spec2Tmult { .. } => I::Spec2Tmult { t, a, b },
+      _ => unreachable!("not a scaling, sum or product"),
+    }
+  }
+
+  pub fn out(&self) -> Option<TensorId> {
+    self.effects().out
+  }
+
+  /// the tensors read
+  fn tensor_args(&self) -> Vec<TensorId> {
+    self.effects().args
   }
 }
 
-/// Size of a tensor: fixed (initial values at init in the constants), or
-/// from the element of a variable
+/// Size of a tensor: fixed (initial values at init in the constants; its
+/// first dimension, GetFEM's sizes()[0]: the test functions of a stand-in
+/// or of a folded result, 1 otherwise), or from the element of a variable
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Shape {
   Fixed {
     len: u32,
     init: u32,
+    first_dim: u32,
   },
   /// proper size times the test dimensions of variables t1, t2 (NONE: no
   /// test)
@@ -385,18 +382,20 @@ pub(crate) struct Cond {
   q: Vec<u32>,
   j: Vec<u32>,
   kqq: Vec<u32>,
+  /// K_QJ factored (C_QJ), K'_QJ factored (C'_QJ) and expanded (for the
+  /// recovery of Q), per j the parts of its base
   kqj: Vec<u32>,
   kqjp: Vec<u32>,
+  kqjx: Vec<u32>,
+  zj: Vec<Vec<u32>>,
   rqp: Vec<u32>,
 }
 
-/// A correction of the condensed system from cluster c: the blocks
-/// K(i, q_a) (NONE: none); jb: index of j in the cluster (NONE: the
-/// right-hand side)
+/// A correction of the condensed right-hand side from cluster c: the
+/// blocks K(i, q_a) (factored, C_IQa; NONE: none)
 #[derive(Clone, Debug)]
 pub(crate) struct CondK {
   c: u32,
-  jb: u32,
   kiq: Vec<u32>,
 }
 
@@ -425,11 +424,7 @@ pub(crate) struct InstructionSet {
   pub subs: Vec<GaFunction>,
   pub inputs: Vec<u32>,
   /// finite element variables read
-  pub vars: Vec<String>,
-  /// per tensor: GetFEM's sparsity (1, 2: vectorized test value, gradient;
-  /// 10: the product of two of sparsity 1), qdim, and for sparsity 2 the
-  /// size of the gradient index (compilation only)
-  sparsity: Vec<(u8, u8, u8)>,
+  pub vars: Vec<VarKey>,
   /// compiled subtrees by structure: an equal one shares the tensor
   /// (GetFEM: sub_tree_are_equal, set_to_copy)
   node_list: std::collections::HashMap<u32, u32>,
@@ -442,7 +437,21 @@ pub(crate) struct InstructionSet {
   pub alias: std::collections::HashMap<u32, u32>,
   /// subtree signatures and their ids; ids of the trees being compiled
   sigs: std::collections::HashMap<Sig, u32>,
-  trees: Vec<(usize, Vec<u32>)>,
+  /// the tensors known at compile time (constants, folded results)
+  constant: Vec<bool>,
+  /// the factored terms
+  factored: Vec<factor::Factored>,
+  /// the tensors written by an emitted instruction
+  written: Vec<bool>,
+  /// compile time: the tensors that are a constant times another (t = c
+  /// base) and the transposes by a contraction with an identity (t = base',
+  /// base N x i); a consumer reads the base where it allows
+  scaled: std::collections::HashMap<u32, (u32, f64)>,
+  transposed: std::collections::HashMap<u32, (u32, usize, usize)>,
+  /// the test dimension of the fixed-size and im variables (known at
+  /// compile time)
+  static_tdim: std::collections::HashMap<u32, usize>,
+  trees: Vec<(usize, Vec<u32>, Vec<u32>)>,
   /// the points' coordinates, the normal are read
   pub needs_x: bool,
   pub needs_normal: bool,
@@ -451,6 +460,10 @@ pub(crate) struct InstructionSet {
   pub needs_kb: bool,
   /// element_curvature is read
   pub needs_curvature: bool,
+  /// the inverse geometric map B is read (base gradients and Hessians,
+  /// XFEM bases, transformations, normals, K/B, curvature, elementary
+  /// transformations; the element loop adds faces, dual and real values)
+  pub needs_b: bool,
   /// Hessians of basis functions read
   pub needs_hess: bool,
   /// values at the points, no assembly
@@ -473,8 +486,6 @@ pub(crate) struct InstructionSet {
   /// system (GetFEM condensation_description)
   conds: Vec<Cond>,
   cond_k: Vec<CondK>,
-  /// assemblies fused over the points (FusedAssembly)
-  fused: Vec<fuse::Fused>,
   /// per variable: tensors of the coefficients and of the base values
   coef: Vec<u32>,
   base_val: Vec<u32>,
@@ -519,6 +530,9 @@ pub(crate) struct ExecState {
   /// the tensors of the instruction set, one after the other
   pub buffer: Vec<f64>,
   pub ranges: Vec<TensorRange>,
+  /// the first dimension of each tensor (GetFEM's sizes()[0]: its test
+  /// functions, 1 without), for the layout
+  pub first_dims: Vec<u32>,
   pub dims: Vec<VarDims>,
   pub coeff: f64,
   /// point, unit normal (sized n by the assembly)
@@ -537,13 +551,8 @@ pub(crate) struct ExecState {
   pub elems: Vec<Vec<f64>>,
   /// element tensor at a point (per point assembly)
   pub pt_elem: Vec<f64>,
-  /// operands of the fused assemblies (per term), their element matrix
-  pub stash: Vec<Vec<(Vec<f64>, Vec<f64>)>>,
-  pub facc: Vec<Vec<f64>>,
-  /// terms by GEMM, element matrix size, for (points, layout)
-  pub fgemm: Vec<Vec<bool>>,
-  pub flen: Vec<usize>,
-  pub fkey: Vec<(usize, u32)>,
+  /// the plans of the factored terms
+  pub fact: Vec<factor::FactState>,
   /// layouts done (a new one changes the sizes)
   pub layouts: u32,
   /// condensation: work (K_QQ^-1, R_Q, a column block)
@@ -568,12 +577,18 @@ pub(crate) trait Ext {
   /// the point; strict: a target is required
   fn trans_call(&mut self, tr: usize, y: &[f64], x: &[f64], strict: bool, ders: bool)
   -> Result<()>;
-  /// derivative of the target point of tr (contact) times the tests of v
-  fn trans_der(&mut self, tr: usize, v: usize, out: &mut [f64]) -> Result<()>;
+  /// the coefficients of the derivative of the target point of tr
+  /// (contact) w.r.t. v, of the values (part 0) or gradients (part 1) of
+  /// its tests
+  fn trans_der(&mut self, tr: usize, v: usize, part: usize, out: &mut [f64]) -> Result<()>;
   fn trans_status(&self, tr: usize) -> usize;
   fn interp_x(&self, tr: usize, out: &mut [f64]) -> Result<()>;
   fn interp_normal(&self, tr: usize, out: &mut [f64]) -> Result<()>;
   fn interp_elt(&self, tr: usize, b: bool, out: &mut [f64]);
+  /// the base (values der 0, gradients 1, Hessians 2) of the element of the
+  /// interpolated variable v at the target point, padded to the dims of v;
+  /// zero without a target point
+  fn interp_base(&mut self, v: usize, der: u8, out: &mut [f64]) -> Result<()>;
   fn interp_field(&mut self, v: usize, der: u8, test: bool, out: &mut [f64]) -> Result<()>;
   /// matrix (column-major, tests of dest x tests of src) of elementary
   /// transformation e on the element
@@ -608,14 +623,13 @@ thread_local! {
 
 /// Test only: instruction counts of an instruction set by kind, the
 /// instructions whose result carries the tests of two variables (the
-/// size of element matrices) and the fused products by leaf kind
+/// size of element matrices)
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct Summary {
   pub kinds: std::collections::BTreeMap<String, usize>,
   pub two_tests: usize,
   pub two_tests_kinds: std::collections::BTreeMap<String, usize>,
-  pub fused_leaves: std::collections::BTreeMap<String, usize>,
 }
 
 impl InstructionSet {
@@ -634,14 +648,6 @@ impl InstructionSet {
         *sm
           .two_tests_kinds
           .entry(name(format!("{i:?}")))
-          .or_default() += 1;
-      }
-    }
-    for f in &self.fused {
-      for leaf in f.leaves() {
-        *sm
-          .fused_leaves
-          .entry(name(format!("{leaf:?}")))
           .or_default() += 1;
       }
     }
@@ -682,11 +688,7 @@ impl InstructionSet {
       }
     }
     if getfem_geom::geotrans::lu_inverse(inv, n) == 0.0 {
-      let names: Vec<&str> = cd
-        .q
-        .iter()
-        .map(|&q| self.vars[q as usize].as_str())
-        .collect();
+      let names: Vec<&str> = cd.q.iter().map(|&q| self.vars[q as usize].name()).collect();
       m.cw = w;
       return Err(Error::InvalidArgument(format!(
         "condensation: singular block of the internal variables {} at a point",
@@ -722,62 +724,84 @@ impl InstructionSet {
           let o = m.range(cd.kqjp[a + nq * jb]).start;
           for c1 in 0..ts[a] {
             let i = off[a] + c1;
-            m.buffer[o + c1 + ts[a] * cj] = (0..n).map(|k| inv[i + n * k] * col[k]).sum();
+            m.buffer[o + cj + nj * c1] = (0..n).map(|k| inv[i + n * k] * col[k]).sum();
           }
         }
       }
-      for a in 0..nq {
-        ext.cond_coupling(
-          cd.q[a] as usize,
-          j as usize,
-          &m.buffer[m.range(cd.kqjp[a + nq * jb])],
-        );
+      // K'_QJ = C'_QJ Z_J^T (the tests (i, k) of j at i nv + k) for the
+      // recovery of Q, as GetFEM stores it
+      let d = m.dims[j as usize];
+      let (nb, td, qj) = (d.nb, d.td.max(1), d.qdim);
+      let nv = qj / td;
+      let mut cols = vec![];
+      let mut r0 = 0;
+      for &z in &cd.zj[jb] {
+        let rz = m.range(z);
+        let nm = rz.len() / (nb * td);
+        for mm in 0..nm {
+          for a in 0..td {
+            cols.push((rz.start + nb * (a + td * mm), a + qj * (r0 + mm)));
+          }
+        }
+        r0 += nm;
+      }
+      for (a, &t) in ts.iter().enumerate() {
+        let (rp, rx) = (m.range(cd.kqjp[a + nq * jb]), m.range(cd.kqjx[a + nq * jb]));
+        let sj = rp.len() / t.max(1);
+        m.buffer[rx.clone()].fill(0.0);
+        for &(zo, s0) in &cols {
+          for k in 0..nv {
+            let s = s0 + k * td;
+            for i in 0..nb {
+              let z = m.buffer[zo + i];
+              let xo = rx.start + t * (i * nv + k);
+              for c1 in 0..t {
+                m.buffer[xo + c1] += m.buffer[rp.start + s + sj * c1] * z;
+              }
+            }
+          }
+        }
+        ext.cond_coupling(cd.q[a] as usize, j as usize, &m.buffer[rx]);
       }
     }
     m.cw = w;
     Ok(())
   }
 
-  /// t = -sum_a K(i, q_a) K'(q_a, j) (CondenseK) or -sum_a K(i, q_a)
-  /// R'(q_a) (CondenseR, jb NONE)
+  /// t = -sum_a K(i, q_a) R'(q_a) (CondenseR)
   #[inline(never)]
-  fn condense_k(&self, t: u32, k: usize, m: &mut ExecState) {
+  fn condense_r(&self, t: u32, k: usize, m: &mut ExecState) {
     let ck = &self.cond_k[k];
     let cd = &self.conds[ck.c as usize];
     let nq = cd.q.len();
     let rt = m.range(t);
-    let mut out = std::mem::take(&mut m.pt_elem);
-    out.clear();
-    out.resize(rt.len(), 0.0);
+    // into t directly: the first contribution assigned (no zeroing, no
+    // copy), the others subtracted
+    let mut first = true;
     for a in 0..nq {
       let s = ck.kiq[a];
       if s == NONE {
         continue;
       }
       let ts = m.range(cd.rqp[a]).len();
-      let kiq = &m.buffer[m.range(s)];
+      let (rk, rb) = (m.range(s), m.range(cd.rqp[a]));
+      let (tv, kiq, b) = views(&mut m.buffer, rt.clone(), rk, rb);
       let ni = kiq.len() / ts.max(1);
-      let rhs = if ck.jb == NONE {
-        cd.rqp[a]
-      } else {
-        cd.kqjp[a + nq * ck.jb as usize]
-      };
-      let b = &m.buffer[m.range(rhs)];
-      let nj = b.len() / ts.max(1);
-      for cj in 0..nj {
+      for (cj, o) in tv.chunks_exact_mut(ni.max(1)).enumerate() {
         for c in 0..ts {
-          let x = b[c + ts * cj];
-          if x == 0.0 {
-            continue;
-          }
-          for ii in 0..ni {
-            out[ii + ni * cj] -= kiq[ii + ni * c] * x;
+          let (x, k) = (b[c + ts * cj], &kiq[ni * c..ni * (c + 1)]);
+          if first && c == 0 {
+            o.iter_mut().zip(k).for_each(|(o, k)| *o = -(k * x));
+          } else if x != 0.0 {
+            o.iter_mut().zip(k).for_each(|(o, k)| *o -= k * x);
           }
         }
       }
+      first = false;
     }
-    m.buffer[rt].copy_from_slice(&out);
-    m.pt_elem = out;
+    if first {
+      m.buffer[rt].fill(0.0);
+    }
   }
 }
 
@@ -827,26 +851,36 @@ impl ExecState {
       self.ranges.push(TensorRange { off, len });
       off += len;
     }
+    self.set_first_dims(gis);
     self.buffer.clear();
     self.buffer.resize(off as usize, 0.0);
     for (s, sl) in gis.shapes.iter().zip(&self.ranges) {
-      if let Shape::Fixed { len, init } = *s {
+      if let Shape::Fixed { len, init, .. } = *s {
         let (o, i, l) = (sl.off as usize, init as usize, len as usize);
         self.buffer[o..o + l].copy_from_slice(&gis.consts[i..i + l]);
       }
     }
   }
 
-  /// the first dimension of a tensor with test functions (GetFEM's
-  /// sizes()[0])
-  fn first_dim(&self, gis: &InstructionSet, s: u32) -> usize {
-    match gis.shapes[s as usize] {
+  /// the first dimensions of the tensors for the current dims
+  fn set_first_dims(&mut self, gis: &InstructionSet) {
+    let dims = &self.dims;
+    let first = |s: &Shape| match *s {
       Shape::Test { t1, t2, .. } => {
         let v = if t1 != NONE { t1 } else { t2 };
-        self.dims[v as usize].tdim()
+        dims[v as usize].tdim() as u32
       }
+      Shape::Fixed { first_dim, .. } => first_dim,
       _ => 1,
-    }
+    };
+    self.first_dims.clear();
+    self.first_dims.extend(gis.shapes.iter().map(first));
+  }
+
+  /// the first dimension of a tensor with test functions (GetFEM's
+  /// sizes()[0])
+  fn first_dim(&self, s: u32) -> usize {
+    self.first_dims[s as usize] as usize
   }
 
   fn range(&self, s: u32) -> std::ops::Range<usize> {
@@ -856,18 +890,296 @@ impl ExecState {
 }
 
 impl InstructionSet {
+  /// a tensor of the given values, known at compile time
   fn const_tensor(&mut self, data: &[f64]) -> TensorId {
+    let s = self.zeros(data.len());
+    let o = self.consts.len() - data.len();
+    self.consts[o..].copy_from_slice(data);
+    self.constant[s as usize] = true;
+    s
+  }
+
+  /// a tensor of len values, zero at the start (a result: not a constant)
+  fn zeros(&mut self, len: usize) -> TensorId {
     let init = self.consts.len() as u32;
-    self.consts.extend_from_slice(data);
+    self.consts.resize(self.consts.len() + len, 0.0);
     self.shapes.push(Shape::Fixed {
-      len: data.len() as u32,
+      len: len as u32,
       init,
+      first_dim: 1,
     });
+    self.constant.resize(self.shapes.len(), false);
     (self.shapes.len() - 1) as u32
   }
 
-  fn zeros(&mut self, len: usize) -> TensorId {
-    self.const_tensor(&vec![0.0; len])
+  /// whether s (or the tensor it shares) is known at compile time
+  pub(crate) fn is_constant(&self, s: TensorId) -> bool {
+    let s = *self.alias.get(&s).unwrap_or(&s);
+    self.constant.get(s as usize).copied().unwrap_or(false)
+  }
+
+  /// the length of tensor s when known at compile time
+  fn static_len(&self, s: TensorId) -> Option<usize> {
+    let s = *self.alias.get(&s).unwrap_or(&s);
+    let td = |v: u32| {
+      if v == NONE {
+        Some(1)
+      } else {
+        self.static_tdim.get(&v).copied()
+      }
+    };
+    match self.shapes[s as usize] {
+      Shape::Fixed { len, .. } => Some(len as usize),
+      Shape::Test { proper, t1, t2 } => Some(proper as usize * td(t1)? * td(t2)?),
+      _ => None,
+    }
+  }
+
+  /// Instruction x appended, or executed now if it only computes from
+  /// constants (constant folding: its result becomes a constant)
+  fn add_point_instruction(&mut self, x: Instruction) {
+    if self.eval_if_constant(x) || self.alias_if_identity(x) {
+      return;
+    }
+    let Some(x) = self.unscaled(x) else {
+      return;
+    };
+    if let Some(t) = x.out() {
+      let k = t as usize;
+      // written again: no longer a view, nor a base of one
+      if self.written.get(k).copied().unwrap_or(false) {
+        self.scaled.retain(|&v, &mut (b, _)| v != t && b != t);
+        self
+          .transposed
+          .retain(|&v, &mut (b, _, _)| v != t && b != t);
+      }
+      // written again (in place, after a folded value): the value as an
+      // instruction first, the tensor no longer constant
+      if self.constant.get(k).copied().unwrap_or(false) {
+        let Shape::Fixed { len, init, .. } = self.shapes[k] else {
+          unreachable!("a constant of fixed length")
+        };
+        let (i, l) = (init as usize, len as usize);
+        let v = self.consts[i..i + l].to_vec();
+        let c = self.const_tensor(&v);
+        self.constant[k] = false;
+        self.instructions.push(Instruction::Copy { t, a: c });
+      }
+      if self.written.len() <= k {
+        self.written.resize(k + 1, false);
+      }
+      self.written[k] = true;
+    }
+    self.instructions.push(x);
+  }
+
+  /// whether s is a constant identity of size n x n
+  fn is_identity(&self, s: TensorId, n: usize) -> bool {
+    let s = *self.alias.get(&s).unwrap_or(&s);
+    let Shape::Fixed { len, init, .. } = self.shapes[s as usize] else {
+      return false;
+    };
+    let i = init as usize;
+    self.is_constant(s)
+      && len as usize == n * n
+      && (0..n * n).all(|k| self.consts[i + k] == f64::from(k % (n + 1) == 0))
+  }
+
+  /// A contraction with a constant identity: its result is the other
+  /// operand (when no transposition is needed, or when it transposes back a
+  /// transpose), shared instead of computed; a transpose is recorded
+  fn alias_if_identity(&mut self, x: Instruction) -> bool {
+    let Instruction::Contraction { t, a, b, i } = x else {
+      return false;
+    };
+    if self.written.get(t as usize).copied().unwrap_or(false) {
+      return false;
+    }
+    let i = i as usize;
+    // t[m + M n] = sum_k a[n + N k] b[m + M k]: a = I gives b; b = I and
+    // N = 1 give a
+    let lone_a = self.static_len(a) == Some(i);
+    let ba = *self.alias.get(&a).unwrap_or(&a);
+    let s = if self.is_identity(a, i) {
+      b
+    } else if lone_a && self.is_identity(b, i) {
+      a
+    } else if self.is_identity(b, i) {
+      // t = a' (a N x i); a = a0' (a0 i x N): t = a0
+      let n = self.static_len(a).map_or(0, |l| l / i);
+      match self.transposed.get(&ba) {
+        Some(&(a0, n0, i0)) if (n0, i0) == (i, n) => a0,
+        _ => {
+          if n > 0 {
+            self.transposed.insert(t, (ba, n, i));
+          }
+          return false;
+        }
+      }
+    } else {
+      return false;
+    };
+    let s = *self.alias.get(&s).unwrap_or(&s);
+    self.alias.insert(t, s);
+    true
+  }
+
+  /// tensor s as (base, c) with s = c base (c = 1: s itself)
+  fn scale_of(&self, s: TensorId) -> (TensorId, f64) {
+    let s = *self.alias.get(&s).unwrap_or(&s);
+    self.scaled.get(&s).copied().unwrap_or((s, 1.0))
+  }
+
+  /// the value of s if a constant scalar
+  fn const_scalar(&self, s: TensorId) -> Option<f64> {
+    let b = *self.alias.get(&s).unwrap_or(&s);
+    match self.shapes[b as usize] {
+      Shape::Fixed { len: 1, init, .. } if self.is_constant(b) => Some(self.consts[init as usize]),
+      _ => None,
+    }
+  }
+
+  /// Instruction x reading the bases of its scaled operands where it is
+  /// linear in them (scalings, sums of equally scaled terms, products): the
+  /// instruction to emit, its result recorded as a scaling (None: an alias,
+  /// nothing to emit)
+  fn unscaled(&mut self, x: Instruction) -> Option<Instruction> {
+    use Instruction as I;
+    let Some(t) = x.out() else {
+      return Some(x);
+    };
+    if self.written.get(t as usize).copied().unwrap_or(false) {
+      return Some(x);
+    }
+    match x {
+      I::ScalarMult { a, c, .. } | I::ScalarDiv { a, c, .. } => {
+        let div = matches!(x, I::ScalarDiv { .. });
+        let (a0, sa) = self.scale_of(a);
+        if let Some(v) = self.const_scalar(c) {
+          self.scaled_as(t, a0, if div { sa / v } else { sa * v })
+        } else {
+          let (c0, sc) = self.scale_of(c);
+          self.rescaled(
+            x.with_tensors(t, a0, c0),
+            if div { sa / sc } else { sa * sc },
+          )
+        }
+      }
+      I::Add { a, b, .. } | I::Sub { a, b, .. } => {
+        let ((a0, sa), (b0, sb)) = (self.scale_of(a), self.scale_of(b));
+        if sa == sb && sa != 1.0 {
+          self.rescaled(x.with_tensors(t, a0, b0), sa)
+        } else {
+          Some(x)
+        }
+      }
+      I::SimpleTmult { a, b, .. }
+      | I::Contraction { a, b, .. }
+      | I::MatrixMult { a, b, .. }
+      | I::DotMult { a, b, .. }
+      | I::DotMultSpec { a, b, .. }
+      | I::SpecContraction { a, b, .. }
+      | I::Spec2Contraction { a, b, .. }
+      | I::SpecTmult { a, b, .. }
+      | I::Spec2Tmult { a, b, .. } => {
+        let ((a0, sa), (b0, sb)) = (self.scale_of(a), self.scale_of(b));
+        if sa == 1.0 && sb == 1.0 {
+          Some(x)
+        } else {
+          self.rescaled(x.with_tensors(t, a0, b0), sa * sb)
+        }
+      }
+      _ => Some(x),
+    }
+  }
+
+  /// y (result t) computed unscaled, then t = s y: y itself if s = 1, else y
+  /// on a new tensor and the scaling
+  fn rescaled(&mut self, y: Instruction, s: f64) -> Option<Instruction> {
+    if s == 1.0 {
+      return Some(y);
+    }
+    let t = y.out()?;
+    let t2 = self.like(t);
+    let (_, a, b) = y.tensors();
+    self.instructions.push(y.with_tensors(t2, a, b));
+    if self.written.len() <= t2 as usize {
+      self.written.resize(t2 as usize + 1, false);
+    }
+    self.written[t2 as usize] = true;
+    self.scaled_as(t, t2, s)
+  }
+
+  /// t = s base: an alias if s = 1, else the scaling, recorded
+  fn scaled_as(&mut self, t: TensorId, base: TensorId, s: f64) -> Option<Instruction> {
+    if s == 1.0 {
+      self.alias.insert(t, base);
+      return None;
+    }
+    let c = self.const_tensor(&[s]);
+    self.scaled.insert(t, (base, s));
+    Some(Instruction::ScalarMult { t, a: base, c })
+  }
+
+  fn eval_if_constant(&mut self, x: Instruction) -> bool {
+    let ef = x.effects();
+    let Some(t) = ef.out else {
+      return false;
+    };
+    let args = ef.args;
+    let written = self.written.get(t as usize).copied().unwrap_or(false);
+    if written || !ef.pure || !args.iter().all(|&a| self.is_constant(a)) {
+      return false;
+    }
+    let Some(len) = self.static_len(t) else {
+      return false;
+    };
+    // the arguments, then the result, in a buffer of their own; the
+    // variables of known size (their test functions: first dimensions)
+    let mut m = ExecState {
+      ranges: vec![TensorRange::default(); self.shapes.len()],
+      dims: vec![VarDims::default(); self.vars.len()],
+      ..ExecState::default()
+    };
+    for (&v, &nb) in &self.static_tdim {
+      m.dims[v as usize] = VarDims {
+        nb,
+        td: 1,
+        qdim: 1,
+        n: 0,
+      };
+    }
+    m.set_first_dims(self);
+    for &a in &args {
+      let b = *self.alias.get(&a).unwrap_or(&a);
+      let Shape::Fixed { len: la, init, .. } = self.shapes[b as usize] else {
+        return false;
+      };
+      let off = m.buffer.len() as u32;
+      m.ranges[a as usize] = TensorRange { off, len: la };
+      let i = init as usize;
+      m.buffer.extend_from_slice(&self.consts[i..i + la as usize]);
+    }
+    let off = m.buffer.len();
+    m.ranges[t as usize] = TensorRange {
+      off: off as u32,
+      len: len as u32,
+    };
+    m.buffer.resize(off + len, 0.0);
+    if self.run(&[x], &mut m, &mut NoExt).is_err() {
+      return false;
+    }
+    let init = self.consts.len() as u32;
+    self.consts.extend_from_slice(&m.buffer[off..]);
+    let first_dim = m.first_dim(t) as u32;
+    self.shapes[t as usize] = Shape::Fixed {
+      len: len as u32,
+      init,
+      first_dim,
+    };
+    self.constant.resize(self.shapes.len(), false);
+    self.constant[t as usize] = true;
+    true
   }
 
   fn shaped(&mut self, s: Shape) -> TensorId {
@@ -894,7 +1206,7 @@ impl InstructionSet {
     fn walk(t: &Tree, i: usize, out: &mut Vec<String>) -> Option<()> {
       let n = &t.n[i];
       match n.ty {
-        Ty::InterpolateDerivative => {
+        Ty::InterpolateDerivative | Ty::InterpDerCoef => {
           out.push(n.interpolate_name_der.clone());
           if !n.interpolate_name.is_empty() {
             out.push(n.interpolate_name.clone());
@@ -948,6 +1260,7 @@ impl InstructionSet {
       };
       let tr = gis.trans.len() as u32;
       gis.trans.push(name.to_string());
+      gis.needs_b = true;
       gis.strict.push(false);
       gis.contact.push(matches!(target, TransKind::Contact));
       gis.trans_ders.push(false);
@@ -977,6 +1290,27 @@ impl InstructionSet {
     self.coef[k]
   }
 
+  /// the full test functions (der) of v into s (GetFEM's formulation: the
+  /// reference of the factored terms, NO_FACTOR, and the terms that do not
+  /// factor)
+  fn copy_test(&mut self, vi: u32, der: Der, side: i8, s: u32) {
+    let z = self.base_of(vi, der, side);
+    match der {
+      Der::Val => self
+        .instructions
+        .push(Instruction::CopyValBase { t: s, z, v: vi }),
+      Der::Grad => self
+        .instructions
+        .push(Instruction::CopyGradBase { t: s, z, v: vi }),
+      Der::Div => self
+        .instructions
+        .push(Instruction::CopyDivergBase { t: s, z, v: vi }),
+      Der::Hess => self
+        .instructions
+        .push(Instruction::CopyHessBase { t: s, z, v: vi }),
+    }
+  }
+
   /// the basis of v at the point: values, gradients (Grad, Div), Hessians;
   /// side 1, -1: on that side of the level set the point is on (Xfem_plus,
   /// Xfem_minus)
@@ -995,6 +1329,7 @@ impl InstructionSet {
       self.xfem_base.insert((vi, d, side), z);
       self.xfem_sides[k] |= if side > 0 { 1 } else { 2 };
       self.needs_hess |= code == 2;
+      self.needs_b = true;
       self.instructions.push(Instruction::XfemBase {
         v: vi,
         z,
@@ -1012,18 +1347,40 @@ impl InstructionSet {
       return cache[k];
     }
     let z = self.shaped(shape);
+    // an interpolated variable: the base of its element at the target point
+    let interp = matches!(self.vars[k], VarKey::Interp(..));
     match der {
+      _ if interp => {
+        let code = match der {
+          Der::Val => 0,
+          Der::Grad | Der::Div => 1,
+          Der::Hess => 2,
+        };
+        match code {
+          0 => self.base_val[k] = z,
+          1 => self.base_grad[k] = z,
+          _ => self.base_hess[k] = z,
+        }
+        self.needs_hess |= code == 2;
+        self.instructions.push(Instruction::InterpBase {
+          z,
+          v: vi,
+          der: code,
+        });
+      }
       Der::Val => {
         self.base_val[k] = z;
         self.instructions.push(Instruction::ValBase { v: vi, z });
       }
       Der::Grad | Der::Div => {
         self.base_grad[k] = z;
+        self.needs_b = true;
         self.instructions.push(Instruction::GradBase { v: vi, z });
       }
       Der::Hess => {
         self.base_hess[k] = z;
         self.needs_hess = true;
+        self.needs_b = true;
         self.instructions.push(Instruction::HessBase { v: vi, z });
       }
     }
@@ -1041,55 +1398,178 @@ impl InstructionSet {
     });
   }
 
-  /// the test functions (der) of v into s; n3: size of the gradient index
-  /// (see fn n3)
-  fn copy_test(
+  /// the parts of the base of a factored test function of v
+  fn factor_bases(&mut self, v: u32, parts: &[factor::Part]) -> Vec<TensorId> {
+    parts
+      .iter()
+      .map(|p| self.base_of(v, p.der, p.kind.side()))
+      .collect()
+  }
+
+  /// the coefficients (C or A) of the factored term t with the derivatives of its
+  /// group, added to the group's: to the sum of their A (C), or a separable
+  /// matrix term (A = c1 c2^T) as its coefficient vectors
+  fn factored_term(
     &mut self,
+    t: &Tree,
     cx: &CompileCtx,
-    vi: u32,
-    der: Der,
-    side: i8,
-    s: u32,
-    n3: usize,
+    sides: &[factor::Side],
+    only: &factor::Only,
+    acc: &mut FactorSum,
   ) -> Option<()> {
-    let z = self.base_of(vi, der, side);
-    let name = &self.vars[vi as usize];
-    let q = cx.defs.var(name)?.qdim() as u8;
-    let vectorized = (cx.vectorized)(name);
-    match der {
-      Der::Val if vectorized => {
-        self
-          .instructions
-          .push(Instruction::CopyVectValBase { t: s, z, v: vi });
-        self.set_sp(s, (1, q, 0));
-      }
-      Der::Val => self
-        .instructions
-        .push(Instruction::CopyValBase { t: s, z, v: vi }),
-      Der::Grad if vectorized => {
-        self
-          .instructions
-          .push(Instruction::CopyVectGradBase { t: s, z, v: vi });
-        self.set_sp(s, (2, q, n3 as u8));
-      }
-      Der::Grad => self
-        .instructions
-        .push(Instruction::CopyGradBase { t: s, z, v: vi }),
-      Der::Div => self
-        .instructions
-        .push(Instruction::CopyDivergBase { t: s, z, v: vi }),
-      Der::Hess => self
-        .instructions
-        .push(Instruction::CopyHessBase { t: s, z, v: vi }),
+    let rw = factor::rewrite(t, cx, sides.len(), Some(sides), only)?;
+    let mut stand_ins = [None; 2];
+    // (a side without base: its own tests)
+    for (s, side) in stand_ins.iter_mut().zip(sides) {
+      *s = side.base.then_some(&side.parts[..]);
     }
+    let cx2 = CompileCtx { stand_ins, ..*cx };
+    let tree = &rw.tree;
+    // (not a block of the condensation: its A is needed as such)
+    let condensed = sides.iter().any(|s| (cx.internal)(s.var.name()));
+    if let Some(sep) = factor::separable(tree).filter(|_| sides.len() == 2 && !condensed) {
+      // c1 with the scalar factors, divisors and signs, innermost first
+      let mut c1 = node(tree, sep.x, self, &cx2)?;
+      let c2 = node(tree, sep.y, self, &cx2)?;
+      for &(op, sn) in sep.wrap.iter().rev() {
+        let sv = match op {
+          Tok::UnaryMinus => self.const_tensor(&[-1.0]),
+          _ => node(tree, sn, self, &cx2)?,
+        };
+        let o = self.like(c1);
+        self.add_point_instruction(if op == Tok::Div {
+          Instruction::ScalarDiv { t: o, a: c1, c: sv }
+        } else {
+          Instruction::ScalarMult { t: o, a: c1, c: sv }
+        });
+        c1 = o;
+      }
+      acc.rank1.push([c1, c2]);
+      return Some(());
+    }
+    let a = node(tree, t.root?, self, &cx2)?;
+    acc.a = if acc.a == NONE {
+      a
+    } else {
+      let s = self.like(a);
+      self.add_point_instruction(Instruction::Add {
+        t: s,
+        a: acc.a,
+        b: a,
+      });
+      s
+    };
     Some(())
   }
 
-  fn var(&mut self, name: &str) -> u32 {
-    if let Some(k) = self.vars.iter().position(|v| v == name) {
-      return k as u32;
+  /// the factored assembly of a group of terms (test functions sides) with
+  /// their coefficients acc (cond: a vector into the condensed right-hand
+  /// side)
+  fn factored_assembly(&mut self, sides: &[factor::Side], acc: FactorSum, cond: bool) {
+    let a = acc.a;
+    let order = sides.len();
+    let (mut v, mut z) = ([NONE; 2], [vec![], vec![]]);
+    let (mut zv, mut elem) = ([NONE; 2], [NONE; 2]);
+    for (k, side) in sides.iter().enumerate() {
+      v[k] = self.var_key(side.var.clone());
+      zv[k] = v[k];
+      if let Some((name, dest)) = &side.elem {
+        zv[k] = self.var(dest);
+        elem[k] = self.elem_mat(name, v[k], zv[k]);
+      }
+      z[k] = if side.base {
+        self.factor_bases(zv[k], &side.parts)
+      } else {
+        // no base: Z the identity of its components
+        let n = side.parts[0].size;
+        let id: Vec<f64> = (0..n * n).map(|i| f64::from(i % (n + 1) == 0)).collect();
+        vec![self.const_tensor(&id)]
+      };
     }
-    self.vars.push(name.to_string());
+    let e = self.nb_elems as u32;
+    self.nb_elems += 1;
+    let f = self.factored.len() as u32;
+    let structure = if order == 2 && a != NONE {
+      factor::structure(self, a)
+    } else {
+      None
+    };
+    self.factored.push(factor::Factored {
+      a,
+      z,
+      v,
+      e,
+      order,
+      structure,
+      per_point: sides
+        .iter()
+        .any(|s| s.im || matches!(&s.var, VarKey::Interp(_, tr) if per_point(tr))),
+      rank1: acc.rank1,
+      zv,
+      elem,
+      cond,
+    });
+    self.instructions.push(if order == 2 {
+      Instruction::FactoredMat { f }
+    } else {
+      Instruction::FactoredVec { f }
+    });
+  }
+
+  /// the matrix of elementary transformation name from vs to vd (tests of
+  /// vd x tests of vs), computed per element (registered on first use)
+  fn elem_mat(&mut self, name: &str, vs: u32, vd: u32) -> TensorId {
+    let key = (name.to_string(), vs, vd);
+    match self.elts.iter().position(|e| *e == key) {
+      Some(e) => self.elt_mats[e],
+      None => {
+        let m = self.shaped(Shape::ElemMat(vd, vs));
+        self.elts.push(key);
+        self.needs_b = true;
+        self.elt_mats.push(m);
+        let e = (self.elts.len() - 1) as u32;
+        self.elt_instructions.push(Instruction::EltTrans { m, e });
+        m
+      }
+    }
+  }
+
+  /// a new result tensor of the shape of t
+  fn like(&mut self, t: TensorId) -> TensorId {
+    match self.shapes[t as usize] {
+      Shape::Fixed { len, first_dim, .. } => {
+        let n = self.zeros(len as usize);
+        if let Shape::Fixed { first_dim: f, .. } = &mut self.shapes[n as usize] {
+          *f = first_dim;
+        }
+        n
+      }
+      sh => self.shaped(sh),
+    }
+  }
+
+  /// the stand-in of the test functions of name with parts of sizes sz (a
+  /// variable of their total size, registered with its size wherever it
+  /// is first used: a subtree on it may be shared, see subtree_ids)
+  fn stand_in(&mut self, name: &str, parts: &[factor::Part]) -> u32 {
+    let vi = self.var_key(VarKey::StandIn(name.to_string(), parts.to_vec()));
+    self
+      .static_tdim
+      .insert(vi, parts.iter().map(|p| p.size).sum());
+    vi
+  }
+
+  /// the index of the workspace variable name
+  fn var(&mut self, name: &str) -> u32 {
+    self.var_key(VarKey::Var(name.to_string()))
+  }
+
+  /// the index of the variable k, registered on first use
+  fn var_key(&mut self, k: VarKey) -> u32 {
+    if let Some(i) = self.vars.iter().position(|v| *v == k) {
+      return i as u32;
+    }
+    self.vars.push(k);
     self.coef.push(NONE);
     self.base_val.push(NONE);
     self.base_grad.push(NONE);
@@ -1098,10 +1578,17 @@ impl InstructionSet {
     (self.vars.len() - 1) as u32
   }
 
+  /// the number of test functions of variable v when known while
+  /// compiling (fixed-size and im variables, stand-ins)
+  pub(crate) fn static_tdim(&self, v: usize) -> Option<usize> {
+    self.static_tdim.get(&(v as u32)).copied()
+  }
+
   pub fn exec_state(&self) -> ExecState {
     let mut m = ExecState {
       buffer: vec![],
       ranges: vec![],
+      first_dims: vec![],
       dims: vec![VarDims::default(); self.vars.len()],
       coeff: 0.0,
       x: vec![],
@@ -1115,11 +1602,7 @@ impl InstructionSet {
       acc: 0.0,
       elems: vec![vec![]; self.nb_elems],
       pt_elem: vec![],
-      stash: vec![vec![]; self.fused.len()],
-      facc: vec![vec![]; self.fused.len()],
-      fgemm: vec![vec![]; self.fused.len()],
-      flen: vec![0; self.fused.len()],
-      fkey: vec![(0, 0); self.fused.len()],
+      fact: vec![factor::FactState::default(); self.factored.len()],
       layouts: 0,
       cw: vec![],
       subs: self.subs.iter().map(GaFunction::exec_state).collect(),
@@ -1132,6 +1615,23 @@ impl InstructionSet {
     let mut it = ins.iter();
     while let Some(i) = it.next() {
       match *i {
+        Instruction::Func1 { .. }
+        | Instruction::Gather { .. }
+        | Instruction::Func2 { .. }
+        | Instruction::FuncNative { .. }
+        | Instruction::FuncExpr { .. }
+        | Instruction::CMatrix { .. }
+        | Instruction::CMatrixTests { .. }
+        | Instruction::SwapInd { .. }
+        | Instruction::IndMoveLast { .. }
+        | Instruction::Contract11 { .. }
+        | Instruction::Contract21 { .. }
+        | Instruction::TransCall { .. }
+        | Instruction::InterpBase { .. }
+        | Instruction::CopyDivergBase { .. }
+        | Instruction::CopyValBase { .. }
+        | Instruction::CopyGradBase { .. }
+        | Instruction::CopyHessBase { .. } => self.run_indirect(i, m, ext)?,
         // at each point (GetFEM ga_instruction_add_to_coeff)
         Instruction::AddToCoeff { a } => m.acc += m.coeff * m.buffer[m.range(a).start],
         Instruction::X { t } => {
@@ -1185,7 +1685,7 @@ impl InstructionSet {
           let (nn, mm) = (av.len() / i, bv.len() / i);
           // GetFEM: dgemm above 6 x 27 (ga_instruction_contraction)
           if i > 6 && mm * nn * i > 27 {
-            gemm(false, true, (mm, nn, i), bv, mm, av, nn, tv, mm);
+            gemm(true, (mm, nn, i), bv, mm, av, nn, tv, mm);
             continue;
           }
           // a dot product (GetFEM reduc_elem_unrolled for one entry)
@@ -1195,6 +1695,19 @@ impl InstructionSet {
               s += x * y;
             }
             tv[0] = s;
+            continue;
+          }
+          // a matrix times a vector: t = sum_k b[k] a(:, k), columns of a
+          // contiguous (the terms in the order of the unrolled loops)
+          if mm == 1 {
+            let tv = &mut tv[..nn];
+            for (k, (ak, &y)) in av.chunks_exact(nn).zip(bv).enumerate() {
+              if k == 0 {
+                tv.iter_mut().zip(ak).for_each(|(o, &x)| *o = x * y);
+              } else {
+                tv.iter_mut().zip(ak).for_each(|(o, &x)| *o += x * y);
+              }
+            }
             continue;
           }
           // lengths up to 6 unrolled (GetFEM ga_instruction_contraction_unrolled)
@@ -1231,7 +1744,7 @@ impl InstructionSet {
           let (mm, kk) = (av.len() / j, bv.len() / j);
           // GetFEM: dgemm above 27 (ga_instruction_matrix_mult)
           if mm * j * kk > 27 {
-            gemm(false, false, (mm, kk, j), av, mm, bv, j, tv, mm);
+            gemm(false, (mm, kk, j), av, mm, bv, j, tv, mm);
             continue;
           }
           // square 2 x 2 and 3 x 3 unrolled (GetFEM ga_instruction_matrix_mult)
@@ -1256,13 +1769,6 @@ impl InstructionSet {
             }
           }
         }
-        Instruction::Func1 { t, a, f } => {
-          let f = self.funcs[f as usize];
-          let (rt, ra) = (m.range(t), m.range(a));
-          for (k, o) in rt.enumerate() {
-            m.buffer[o] = f(m.buffer[ra.start + k]);
-          }
-        }
         Instruction::Copy { t, a } => {
           let ra = m.range(a);
           let o = m.range(t).start;
@@ -1274,18 +1780,7 @@ impl InstructionSet {
           tv.iter_mut().zip(av).for_each(|(o, x)| *o += x);
         }
         Instruction::Condense { c } => self.condense(c as usize, m, ext)?,
-        Instruction::CondenseK { t, k } | Instruction::CondenseR { t, k } => {
-          self.condense_k(t, k as usize, m)
-        }
-        Instruction::CondVecAssemblyPt { t, v } => {
-          let r = m.range(t);
-          let c = m.coeff;
-          let mut el = std::mem::take(&mut m.pt_elem);
-          el.clear();
-          el.extend(m.buffer[r].iter().map(|x| x * c));
-          ext.cond_vector(v as usize, &el);
-          m.pt_elem = el;
-        }
+        Instruction::CondenseR { t, k } => self.condense_r(t, k as usize, m),
         Instruction::Trace { t, a, n } => {
           let (rt, ra) = (m.range(t), m.range(a));
           let n = n as usize;
@@ -1314,83 +1809,6 @@ impl InstructionSet {
           }
           m.buffer[tt] = s;
         }
-        Instruction::CopyDivergBase { t, z, v } => {
-          let d = m.dims[v as usize];
-          let (rt, zz) = (m.range(t), m.range(z).start);
-          let (nb, q, td) = (d.nb, d.qdim, d.td);
-          m.buffer[rt.clone()].fill(0.0);
-          for j in 0..d.n {
-            for i in 0..nb {
-              if td == 1 {
-                m.buffer[rt.start + i * q + j] = m.buffer[zz + i + nb * j];
-              } else {
-                m.buffer[rt.start + i] += m.buffer[zz + i + nb * (j + td * j)];
-              }
-            }
-          }
-        }
-        Instruction::Gather { t, a, map } => {
-          let (rt, ra) = (m.range(t), m.range(a));
-          let map = &self.maps[map as usize];
-          let l = rt.len() / map.len();
-          for (k, &o) in map.iter().enumerate() {
-            let src = ra.start + o as usize * l;
-            m.buffer.copy_within(src..src + l, rt.start + k * l);
-          }
-        }
-        Instruction::Func2 { t, a, b, f } => {
-          let f = self.funcs2[f as usize];
-          let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
-          let (sa, sb) = (ra.len() > 1, rb.len() > 1);
-          for (k, o) in rt.enumerate() {
-            let x = m.buffer[ra.start + if sa { k } else { 0 }];
-            let y = m.buffer[rb.start + if sb { k } else { 0 }];
-            m.buffer[o] = f(x, y);
-          }
-        }
-        Instruction::FuncNative { t, a, b, f } => {
-          let f = &self.natives[f as usize].0;
-          let (rt, ra) = (m.range(t), m.range(a));
-          let rb = if b == NONE { None } else { Some(m.range(b)) };
-          let sa = ra.len() > 1;
-          for (k, o) in rt.enumerate() {
-            let x = m.buffer[ra.start + if sa { k } else { 0 }];
-            let y = rb.as_ref().map_or(0.0, |rb| {
-              m.buffer[rb.start + if rb.len() > 1 { k } else { 0 }]
-            });
-            m.buffer[o] = f(x, y);
-          }
-        }
-        Instruction::FuncExpr { t, a, b, f } => {
-          let sub = &self.subs[f as usize];
-          let mut sm = std::mem::take(&mut m.subs[f as usize]);
-          let (rt, ra) = (m.range(t), m.range(a));
-          let rb = (b != NONE).then(|| m.range(b));
-          let ins0 = sm.range(sub.gis.inputs[0]).start;
-          let out = sm.range(sub.out).start;
-          for k in 0..rt.len() {
-            sm.buffer[ins0] = m.buffer[ra.start + if ra.len() > 1 { k } else { 0 }];
-            if let Some(rb) = &rb {
-              let i1 = sm.range(sub.gis.inputs[1]).start;
-              sm.buffer[i1] = m.buffer[rb.start + if rb.len() > 1 { k } else { 0 }];
-            }
-            sub.gis.run(&sub.gis.instructions, &mut sm, ext)?;
-            m.buffer[rt.start + k] = sm.buffer[out];
-          }
-          m.subs[f as usize] = sm;
-        }
-        Instruction::CMatrix { t, l } | Instruction::CMatrixTests { t, l } => {
-          let comps = &self.maps[l as usize];
-          let rt = m.range(t);
-          let s = rt.len() / comps.len();
-          for (k, &c) in comps.iter().enumerate() {
-            let rc = m.range(c);
-            for j in 0..s {
-              m.buffer[rt.start + k * s + j] =
-                m.buffer[rc.start + if rc.len() > 1 { j } else { 0 }];
-            }
-          }
-        }
         Instruction::DotMult { t, a, b } | Instruction::DotDiv { t, a, b } => {
           let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
           let (tv, av, bv) = views(&mut m.buffer, rt, ra, rb);
@@ -1404,7 +1822,7 @@ impl InstructionSet {
           }
         }
         Instruction::DotMultSpec { t, a, b } => {
-          let s21 = m.first_dim(self, b);
+          let s21 = m.first_dim(b);
           let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
           let (tv, av, bv) = views(&mut m.buffer, rt, ra, rb);
           let s22 = bv.len() / s21;
@@ -1455,98 +1873,6 @@ impl InstructionSet {
             }
           }
         }
-        Instruction::SwapInd { t, a, l } => {
-          let q = &self.maps[l as usize];
-          let (nn1, nn2, ii2, ii3) = (q[0] as usize, q[1] as usize, q[2] as usize, q[3] as usize);
-          let (rt, ra) = (m.range(t), m.range(a));
-          let ii1 = rt.len() / (nn1 * nn2 * ii2 * ii3);
-          let mut it = rt.start;
-          for ii in 0..ii3 {
-            for j in 0..nn1 {
-              for k in 0..ii2 {
-                for l in 0..nn2 {
-                  let ind =
-                    j * ii1 + k * ii1 * nn1 + l * ii1 * nn1 * ii2 + ii * ii1 * nn1 * ii2 * nn2;
-                  for mm in 0..ii1 {
-                    m.buffer[it] = m.buffer[ra.start + mm + ind];
-                    it += 1;
-                  }
-                }
-              }
-            }
-          }
-        }
-        Instruction::IndMoveLast { t, a, l } => {
-          let q = &self.maps[l as usize];
-          let (nn, ii2) = (q[0] as usize, q[1] as usize);
-          let (rt, ra) = (m.range(t), m.range(a));
-          let ii1 = rt.len() / (nn * ii2);
-          let mut it = rt.start;
-          for ii in 0..nn {
-            for j in 0..ii2 {
-              let ind = ii * ii1 + j * ii1 * nn;
-              for k in 0..ii1 {
-                m.buffer[it] = m.buffer[ra.start + k + ind];
-                it += 1;
-              }
-            }
-          }
-        }
-        Instruction::Contract11 { t, a, l } => {
-          let q = &self.maps[l as usize];
-          let (nn, ii2, ii3) = (q[0] as usize, q[1] as usize, q[2] as usize);
-          let (rt, ra) = (m.range(t), m.range(a));
-          let ii1 = ra.len() / (nn * nn * ii2 * ii3);
-          let mut it = rt.start;
-          for ii in 0..ii3 {
-            for j in 0..ii2 {
-              for k in 0..ii1 {
-                let pre = k + j * ii1 * nn + ii * ii1 * nn * ii2 * nn;
-                let mut v = 0.0;
-                for n in 0..nn {
-                  v += m.buffer[ra.start + pre + n * ii1 + n * ii1 * nn * ii2];
-                }
-                m.buffer[it] = v;
-                it += 1;
-              }
-            }
-          }
-        }
-        Instruction::Contract21 { t, a, b, l } => {
-          let q = &self.maps[l as usize];
-          let (nn, ii1, ii2, ii3, ii4) = (
-            q[0] as usize,
-            q[1] as usize,
-            q[2] as usize,
-            q[3] as usize,
-            q[4] as usize,
-          );
-          let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
-          let (tv, av, bv) = views(&mut m.buffer, rt, ra, rb);
-          let ift1 = av.len() / (nn * ii1 * ii2);
-          let ift2 = bv.len() / (nn * ii3 * ii4);
-          let mut it = 0;
-          for ii in 0..ii4 {
-            for j in 0..ii3 {
-              for k in 0..ii2 {
-                for l in 0..ii1 {
-                  for pp in 0..ift2 {
-                    for qq in 0..ift1 {
-                      let ind1 = qq + l * ift1 + k * ift1 * ii1 * nn;
-                      let ind2 = pp + j * ift2 + ii * ift2 * ii3 * nn;
-                      let mut v = 0.0;
-                      for n in 0..nn {
-                        v += av[ind1 + n * ift1 * ii1] * bv[ind2 + n * ift2 * ii3];
-                      }
-                      tv[it] = v;
-                      it += 1;
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
         Instruction::Cross { t, a, b } => {
           let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
           let (tv, x, y) = views(&mut m.buffer, rt, ra, rb);
@@ -1578,18 +1904,9 @@ impl InstructionSet {
           let r = m.range(t);
           ext.im_val(v as usize, &mut m.buffer[r])?;
         }
-        Instruction::TransCall { tr, y } => {
-          let yv: &[f64] = if y == NONE {
-            &[]
-          } else {
-            &m.buffer[m.range(y)]
-          };
-          let k = tr as usize;
-          ext.trans_call(k, yv, &m.x, self.strict[k], self.trans_ders[k])?;
-        }
-        Instruction::TransDer { t, tr, v } => {
+        Instruction::TransDer { t, tr, v, part } => {
           let r = m.range(t);
-          ext.trans_der(tr as usize, v as usize, &mut m.buffer[r])?;
+          ext.trans_der(tr as usize, v as usize, part as usize, &mut m.buffer[r])?;
         }
         Instruction::InterpX { t, tr } => {
           let r = m.range(t);
@@ -1696,6 +2013,18 @@ impl InstructionSet {
           let r = m.range(t);
           m.buffer[r].copy_from_slice(&m.curvature);
         }
+        Instruction::BuiltinValue { t, a, b, f } => {
+          let bi = crate::operators::BUILTINS[(f & 0xff) as usize];
+          let (rt, ra) = (m.range(t), m.range(a));
+          let rb = if b == NONE {
+            ra.start..ra.start
+          } else {
+            m.range(b)
+          };
+          let (tv, av, bv) = views(&mut m.buffer, rt, ra, rb);
+          bi.value_n(av, bv, (f >> 8) as usize, tv)
+            .map_err(Error::InvalidArgument)?;
+        }
         Instruction::Nonlin { t, a, b, op } => {
           // arguments and result in the buffer, no allocation (GetFEM:
           // ga_instruction_eval_OP)
@@ -1769,38 +2098,6 @@ impl InstructionSet {
             }
           }
         }
-        Instruction::CopyValBase { t, z, v }
-        | Instruction::CopyGradBase { t, z, v }
-        | Instruction::CopyHessBase { t, z, v } => {
-          let d = m.dims[v as usize];
-          let (rt, rz) = (m.range(t), m.range(z));
-          let (nb, td) = (d.nb, d.td);
-          let qm = d.qdim / td;
-          if qm == 1 {
-            let zz = rz.start;
-            m.buffer.copy_within(zz..zz + rz.len(), rt.start);
-          } else {
-            // t(i Q + j, j td + k, l) = Z(i, k, l): components as the
-            // values (GetFEM's copy_val_base: k Q + j, inconsistent)
-            let nl = match i {
-              Instruction::CopyValBase { .. } => 1,
-              Instruction::CopyGradBase { .. } => d.n,
-              _ => d.n * d.n,
-            };
-            let s = nb * qm;
-            m.buffer[rt.clone()].fill(0.0);
-            for l in 0..nl {
-              for k in 0..td {
-                for ii in 0..nb {
-                  let zv = m.buffer[rz.start + ii + nb * (k + td * l)];
-                  for j in 0..qm {
-                    m.buffer[rt.start + ii * qm + j + s * (j * td + k + qm * td * l)] = zv;
-                  }
-                }
-              }
-            }
-          }
-        }
         Instruction::Normal { t } => {
           let r = m.range(t);
           let n = r.len();
@@ -1810,12 +2107,18 @@ impl InstructionSet {
           let (rt, ra) = (m.range(t), m.range(a));
           let (j, k, ii) = ((jk & 0xffff) as usize, (jk >> 16) as usize, i as usize);
           let l = ra.len() / (j * k * ii);
-          let mut it = rt.start;
+          let (tv, av, _) = views(&mut m.buffer, rt, ra.clone(), ra);
+          let mut it = 0;
           for i in 0..ii {
             for jj in 0..j {
               for kk in 0..k {
-                let s3 = ra.start + i * j * k * l + jj * l + kk * j * l;
-                m.buffer.copy_within(s3..s3 + l, it);
+                let s3 = i * j * k * l + jj * l + kk * j * l;
+                // (single entries: no copy call)
+                if l == 1 {
+                  tv[it] = av[s3];
+                } else {
+                  tv[it..it + l].copy_from_slice(&av[s3..s3 + l]);
+                }
                 it += l;
               }
             }
@@ -1824,10 +2127,10 @@ impl InstructionSet {
         Instruction::SpecContraction { t, a, b, nn } => {
           let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
           let nn = nn as usize;
-          let s1 = m.first_dim(self, a);
+          let s1 = m.first_dim(a);
           let s11 = ra.len() / (s1 * nn);
           let s111 = s1 * s11;
-          let s2 = m.first_dim(self, b);
+          let s2 = m.first_dim(b);
           let mut it = rt.start;
           for i in 0..s11 {
             for n in 0..s2 {
@@ -1846,10 +2149,10 @@ impl InstructionSet {
         Instruction::Spec2Contraction { t, a, b, nn } => {
           let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
           let nn = nn as usize;
-          let s1 = m.first_dim(self, a);
+          let s1 = m.first_dim(a);
           let s11 = ra.len() / (s1 * nn);
           let s111 = s1 * s11;
-          let s2 = m.first_dim(self, b);
+          let s2 = m.first_dim(b);
           let s22 = rb.len() / (s2 * nn);
           let s222 = s2 * s22;
           let mut it = rt.start;
@@ -1890,7 +2193,6 @@ impl InstructionSet {
               for i2 in 0..ii {
                 let o = mn * (i2 + ii * kk);
                 gemm(
-                  false,
                   true,
                   (m_, n_, j),
                   &av[m_ * i2..],
@@ -1907,7 +2209,6 @@ impl InstructionSet {
             for kk in 0..k {
               let o = nmi * kk;
               gemm(
-                false,
                 true,
                 (n_, mi_, j),
                 &bv[nj * kk..],
@@ -1951,7 +2252,7 @@ impl InstructionSet {
         Instruction::Spec2Tmult { t, a, b } => {
           let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
           let ii = ra.len();
-          let m_ = m.first_dim(self, b);
+          let m_ = m.first_dim(b);
           let j = rb.len() / m_;
           let mut it = rt.start;
           for jj in 0..j {
@@ -1963,200 +2264,6 @@ impl InstructionSet {
             }
           }
         }
-        Instruction::CopyVectValBase { t, z, v } | Instruction::CopyVectGradBase { t, z, v } => {
-          let d = m.dims[v as usize];
-          let (rt, rz) = (m.range(t), m.range(z));
-          let (nb, q) = (d.nb, d.qdim);
-          let nl = if let Instruction::CopyVectGradBase { .. } = i {
-            d.n
-          } else {
-            1
-          };
-          // t(i q + j, j + q l) = Z(i, l), the rest stays zero
-          // column j + q l of t (s rows): Z(i, l) at rows i q + j
-          let (tv, zv, _) = views(&mut m.buffer, rt, rz.clone(), rz);
-          match q {
-            2 => copy_vect::<2>(tv, zv, nb, nl),
-            3 => copy_vect::<3>(tv, zv, nb, nl),
-            _ => {
-              let s = nb * q;
-              for (c, col) in tv.chunks_exact_mut(s).take(q * nl).enumerate() {
-                let (j, l) = (c % q, c / q);
-                for (y, &x) in col.chunks_exact_mut(q).zip(&zv[nb * l..nb * (l + 1)]) {
-                  y[j] = x;
-                }
-              }
-            }
-          }
-        }
-        Instruction::ContractionOpt11 { t, a, b, nn } => {
-          // the nonzeros only (the rest stays zero, GetFEM opt1_1)
-          let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
-          let (tv, av, bv) = views(&mut m.buffer, rt, ra, rb);
-          let nn = nn as usize;
-          // column ii nn + k of t (s2 rows): a[ii nn] b[j nn] at rows j nn + k
-          match nn {
-            1 => opt11::<1>(tv, av, bv),
-            2 => opt11::<2>(tv, av, bv),
-            3 => opt11::<3>(tv, av, bv),
-            _ => {
-              let s2 = bv.len() / nn;
-              for (c, col) in tv.chunks_exact_mut(s2).enumerate() {
-                let (ii, k) = (c / nn, c % nn);
-                let x = av[ii * nn];
-                for (y, b) in col.chunks_exact_mut(nn).zip(bv.chunks_exact(nn)) {
-                  y[k] = x * b[0];
-                }
-              }
-            }
-          }
-        }
-        Instruction::ContractionOpt01 { t, a, b, nn } => {
-          let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
-          let (tv, av, bv) = views(&mut m.buffer, rt, ra, rb);
-          let nn = nn as usize;
-          if nn == 2 || nn == 3 {
-            if nn == 2 {
-              opt01::<2>(tv, av, bv);
-            } else {
-              opt01::<3>(tv, av, bv);
-            }
-            continue;
-          }
-          let s1 = av.len() / nn;
-          let s2n = bv.len() / nn / nn;
-          let mut it = tv.chunks_exact_mut(nn);
-          for ii in 0..s1 {
-            for b in bv.chunks_exact(nn).take(s2n) {
-              let o = it.next().unwrap();
-              for (k, y) in o.iter_mut().enumerate() {
-                *y = av[ii + k * s1] * b[0];
-              }
-            }
-          }
-        }
-        Instruction::ContractionOpt02 { t, a, b, nq } => {
-          let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
-          let (tv, av, bv) = views(&mut m.buffer, rt, ra, rb);
-          let (n, q) = ((nq & 0xffff) as usize, (nq >> 16) as usize);
-          let nn = n * q;
-          let (s1, s2) = (av.len() / nn, bv.len() / nn);
-          let (s2q, s1qq, s2qq) = (s2 / q, s1 * q, s2 * q);
-          // t[l + q j + s2 i] = sum_m a[i + s1 l + s1 q m] b[j q + s2 q m]
-          match q {
-            2 => match n {
-              2 => opt02n::<2, 2>(tv, av, bv),
-              3 => opt02n::<3, 2>(tv, av, bv),
-              _ => opt02::<2>(tv, av, bv, n),
-            },
-            3 => match n {
-              2 => opt02n::<2, 3>(tv, av, bv),
-              3 => opt02n::<3, 3>(tv, av, bv),
-              _ => opt02::<3>(tv, av, bv, n),
-            },
-            _ => {
-              tv.fill(0.0);
-              for ii in 0..s1 {
-                let row = &mut tv[s2 * ii..s2 * (ii + 1)];
-                for mm in 0..n {
-                  let al = &av[ii + s1qq * mm..];
-                  for j in 0..s2q {
-                    let y = bv[j * q + s2qq * mm];
-                    for (l, o) in row[j * q..(j + 1) * q].iter_mut().enumerate() {
-                      *o += al[s1 * l] * y;
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-        Instruction::ContractionOpt20 { t, a, b, nq } => {
-          let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
-          let (tv, av, bv) = views(&mut m.buffer, rt, ra, rb);
-          let (n, q) = ((nq & 0xffff) as usize, (nq >> 16) as usize);
-          let nn = n * q;
-          let (s1, s2) = (av.len() / nn, bv.len() / nn);
-          let (s1q, s1qq, s2qq) = (s1 / q, s1 * q, s2 * q);
-          // t[j + s2 (l + q i)] = sum_m a[i q + s1 q m] b[l s2 + j + s2 q m]
-          // (the first term written)
-          if n == 2 || n == 3 {
-            if n == 2 {
-              opt20::<2>(tv, av, bv, q);
-            } else {
-              opt20::<3>(tv, av, bv, q);
-            }
-            continue;
-          }
-          for ii in 0..s1q {
-            for l in 0..q {
-              let row = &mut tv[s2 * (l + q * ii)..s2 * (l + q * ii + 1)];
-              for mm in 0..n {
-                let x = av[ii * q + s1qq * mm];
-                let br = &bv[l * s2 + s2qq * mm..l * s2 + s2qq * mm + s2];
-                let it = row.iter_mut().zip(br);
-                if mm == 0 {
-                  it.for_each(|(o, y)| *o = x * y);
-                } else {
-                  it.for_each(|(o, y)| *o += x * y);
-                }
-              }
-            }
-          }
-        }
-        Instruction::ContractionOpt22 { t, a, b, nq } => {
-          let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
-          let (tv, av, bv) = views(&mut m.buffer, rt, ra, rb);
-          let (n, q) = ((nq & 0xffff) as usize, (nq >> 16) as usize);
-          let (s1, s2) = (av.len() / (n * q), bv.len() / (n * q));
-          // the nonzeros only: t[j q + k + s2 (i q + k)] = sum_m a[i q + s1 q
-          // m] b[j q + s2 q m] for each component k
-          for i in 0..s1 / q {
-            for j in 0..s2 / q {
-              let x: f64 = (0..n)
-                .map(|mm| av[i * q + s1 * q * mm] * bv[j * q + s2 * q * mm])
-                .sum();
-              for k in 0..q {
-                tv[j * q + k + s2 * (i * q + k)] = x;
-              }
-            }
-          }
-        }
-        Instruction::MatAssemblyOpt10 { t, v1, v2, e } => {
-          let r = m.range(t);
-          let (d1, d2) = (m.dims[v1 as usize], m.dims[v2 as usize]);
-          let q = d1.qdim;
-          let (ss1, ss2) = (d1.nb, d2.nb);
-          let s1q = q * d1.tdim();
-          let (c, e) = (m.coeff, e as usize);
-          let mut el = std::mem::take(&mut m.elems[e]);
-          el.resize(ss1 * ss2, 0.0);
-          let tv = &m.buffer[r];
-          if m.ipt == 0 {
-            for (j, ej) in el.chunks_exact_mut(ss1).enumerate() {
-              for (o, x) in ej
-                .iter_mut()
-                .zip(tv[j * s1q..j * s1q + ss1 * q].chunks_exact(q))
-              {
-                *o = x[0] * c;
-              }
-            }
-          } else {
-            for (j, ej) in el.chunks_exact_mut(ss1).enumerate() {
-              for (o, x) in ej
-                .iter_mut()
-                .zip(tv[j * s1q..j * s1q + ss1 * q].chunks_exact(q))
-              {
-                *o += x[0] * c;
-              }
-            }
-          }
-          if m.ipt + 1 == m.nbpt {
-            ext.matrix_opt10(v1 as usize, v2 as usize, q, &el);
-          }
-          m.elems[e] = el;
-        }
-        Instruction::FusedAssembly { f } => self.fused_assembly(f as usize, m, ext),
         Instruction::MatAssembly { t, v1, v2, e } => {
           let r = m.range(t);
           let (c, e) = (m.coeff, e as usize);
@@ -2176,6 +2283,8 @@ impl InstructionSet {
           }
           m.elems[e] = el;
         }
+        Instruction::FactoredVec { f } => factor::factored_vec(self, f as usize, m, ext),
+        Instruction::FactoredMat { f } => factor::factored_mat(self, f as usize, m, ext),
         Instruction::VecAssembly { t, v, e } => {
           let r = m.range(t);
           let (c, e) = (m.coeff, e as usize);
@@ -2199,6 +2308,247 @@ impl InstructionSet {
     }
     Ok(())
   }
+
+  /// The rare instructions reading tables of the instruction set
+  /// (functions, maps, transformations) and the bases of interpolated
+  /// variables, out of line: the loop of run keeps (almost) no pointers into
+  /// the set at its entry (lean)
+  #[inline(never)]
+  fn run_indirect(&self, i: &Instruction, m: &mut ExecState, ext: &mut impl Ext) -> Result<()> {
+    match *i {
+      Instruction::Func1 { t, a, f } => {
+        let f = self.funcs[f as usize];
+        let (rt, ra) = (m.range(t), m.range(a));
+        for (k, o) in rt.enumerate() {
+          m.buffer[o] = f(m.buffer[ra.start + k]);
+        }
+      }
+      Instruction::Gather { t, a, map } => {
+        let (rt, ra) = (m.range(t), m.range(a));
+        let map = &self.maps[map as usize];
+        let l = rt.len() / map.len();
+        if l == 1 {
+          // single entries (components, slices): indexed, not one memmove
+          // each
+          for (k, &o) in map.iter().enumerate() {
+            m.buffer[rt.start + k] = m.buffer[ra.start + o as usize];
+          }
+        } else {
+          for (k, &o) in map.iter().enumerate() {
+            let src = ra.start + o as usize * l;
+            m.buffer.copy_within(src..src + l, rt.start + k * l);
+          }
+        }
+      }
+      Instruction::Func2 { t, a, b, f } => {
+        let f = self.funcs2[f as usize];
+        let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
+        let (sa, sb) = (ra.len() > 1, rb.len() > 1);
+        for (k, o) in rt.enumerate() {
+          let x = m.buffer[ra.start + if sa { k } else { 0 }];
+          let y = m.buffer[rb.start + if sb { k } else { 0 }];
+          m.buffer[o] = f(x, y);
+        }
+      }
+      Instruction::FuncNative { t, a, b, f } => {
+        let f = &self.natives[f as usize].0;
+        let (rt, ra) = (m.range(t), m.range(a));
+        let rb = if b == NONE { None } else { Some(m.range(b)) };
+        let sa = ra.len() > 1;
+        for (k, o) in rt.enumerate() {
+          let x = m.buffer[ra.start + if sa { k } else { 0 }];
+          let y = rb.as_ref().map_or(0.0, |rb| {
+            m.buffer[rb.start + if rb.len() > 1 { k } else { 0 }]
+          });
+          m.buffer[o] = f(x, y);
+        }
+      }
+      Instruction::FuncExpr { t, a, b, f } => {
+        let sub = &self.subs[f as usize];
+        let mut sm = std::mem::take(&mut m.subs[f as usize]);
+        let (rt, ra) = (m.range(t), m.range(a));
+        let rb = (b != NONE).then(|| m.range(b));
+        let ins0 = sm.range(sub.gis.inputs[0]).start;
+        let out = sm.range(sub.out).start;
+        for k in 0..rt.len() {
+          sm.buffer[ins0] = m.buffer[ra.start + if ra.len() > 1 { k } else { 0 }];
+          if let Some(rb) = &rb {
+            let i1 = sm.range(sub.gis.inputs[1]).start;
+            sm.buffer[i1] = m.buffer[rb.start + if rb.len() > 1 { k } else { 0 }];
+          }
+          sub.gis.run(&sub.gis.instructions, &mut sm, ext)?;
+          m.buffer[rt.start + k] = sm.buffer[out];
+        }
+        m.subs[f as usize] = sm;
+      }
+      Instruction::CMatrix { t, l } | Instruction::CMatrixTests { t, l } => {
+        let comps = &self.maps[l as usize];
+        let rt = m.range(t);
+        let s = rt.len() / comps.len();
+        for (k, &c) in comps.iter().enumerate() {
+          let rc = m.range(c);
+          for j in 0..s {
+            m.buffer[rt.start + k * s + j] = m.buffer[rc.start + if rc.len() > 1 { j } else { 0 }];
+          }
+        }
+      }
+      Instruction::SwapInd { t, a, l } => {
+        let q = &self.maps[l as usize];
+        let (nn1, nn2, ii2, ii3) = (q[0] as usize, q[1] as usize, q[2] as usize, q[3] as usize);
+        let (rt, ra) = (m.range(t), m.range(a));
+        let ii1 = rt.len() / (nn1 * nn2 * ii2 * ii3);
+        let mut it = rt.start;
+        for ii in 0..ii3 {
+          for j in 0..nn1 {
+            for k in 0..ii2 {
+              for l in 0..nn2 {
+                let ind =
+                  j * ii1 + k * ii1 * nn1 + l * ii1 * nn1 * ii2 + ii * ii1 * nn1 * ii2 * nn2;
+                for mm in 0..ii1 {
+                  m.buffer[it] = m.buffer[ra.start + mm + ind];
+                  it += 1;
+                }
+              }
+            }
+          }
+        }
+      }
+      Instruction::IndMoveLast { t, a, l } => {
+        let q = &self.maps[l as usize];
+        let (nn, ii2) = (q[0] as usize, q[1] as usize);
+        let (rt, ra) = (m.range(t), m.range(a));
+        let ii1 = rt.len() / (nn * ii2);
+        let mut it = rt.start;
+        for ii in 0..nn {
+          for j in 0..ii2 {
+            let ind = ii * ii1 + j * ii1 * nn;
+            for k in 0..ii1 {
+              m.buffer[it] = m.buffer[ra.start + k + ind];
+              it += 1;
+            }
+          }
+        }
+      }
+      Instruction::Contract11 { t, a, l } => {
+        let q = &self.maps[l as usize];
+        let (nn, ii2, ii3) = (q[0] as usize, q[1] as usize, q[2] as usize);
+        let (rt, ra) = (m.range(t), m.range(a));
+        let ii1 = ra.len() / (nn * nn * ii2 * ii3);
+        let mut it = rt.start;
+        for ii in 0..ii3 {
+          for j in 0..ii2 {
+            for k in 0..ii1 {
+              let pre = k + j * ii1 * nn + ii * ii1 * nn * ii2 * nn;
+              let mut v = 0.0;
+              for n in 0..nn {
+                v += m.buffer[ra.start + pre + n * ii1 + n * ii1 * nn * ii2];
+              }
+              m.buffer[it] = v;
+              it += 1;
+            }
+          }
+        }
+      }
+      Instruction::Contract21 { t, a, b, l } => {
+        let q = &self.maps[l as usize];
+        let (nn, ii1, ii2, ii3, ii4) = (
+          q[0] as usize,
+          q[1] as usize,
+          q[2] as usize,
+          q[3] as usize,
+          q[4] as usize,
+        );
+        let (rt, ra, rb) = (m.range(t), m.range(a), m.range(b));
+        let (tv, av, bv) = views(&mut m.buffer, rt, ra, rb);
+        let ift1 = av.len() / (nn * ii1 * ii2);
+        let ift2 = bv.len() / (nn * ii3 * ii4);
+        let mut it = 0;
+        for ii in 0..ii4 {
+          for j in 0..ii3 {
+            for k in 0..ii2 {
+              for l in 0..ii1 {
+                for pp in 0..ift2 {
+                  for qq in 0..ift1 {
+                    let ind1 = qq + l * ift1 + k * ift1 * ii1 * nn;
+                    let ind2 = pp + j * ift2 + ii * ift2 * ii3 * nn;
+                    let mut v = 0.0;
+                    for n in 0..nn {
+                      v += av[ind1 + n * ift1 * ii1] * bv[ind2 + n * ift2 * ii3];
+                    }
+                    tv[it] = v;
+                    it += 1;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      Instruction::InterpBase { z, v, der } => {
+        let r = m.range(z);
+        ext.interp_base(v as usize, der, &mut m.buffer[r])?;
+      }
+      Instruction::TransCall { tr, y } => {
+        let yv: &[f64] = if y == NONE {
+          &[]
+        } else {
+          &m.buffer[m.range(y)]
+        };
+        let k = tr as usize;
+        ext.trans_call(k, yv, &m.x, self.strict[k], self.trans_ders[k])?;
+      }
+      // the full test tensors (the reference of the factored terms)
+      Instruction::CopyDivergBase { t, z, v } => {
+        let d = m.dims[v as usize];
+        let (rt, zz) = (m.range(t), m.range(z).start);
+        let (nb, q, td) = (d.nb, d.qdim, d.td);
+        m.buffer[rt.clone()].fill(0.0);
+        for j in 0..d.n {
+          for i in 0..nb {
+            if td == 1 {
+              m.buffer[rt.start + i * q + j] = m.buffer[zz + i + nb * j];
+            } else {
+              m.buffer[rt.start + i] += m.buffer[zz + i + nb * (j + td * j)];
+            }
+          }
+        }
+      }
+      Instruction::CopyValBase { t, z, v }
+      | Instruction::CopyGradBase { t, z, v }
+      | Instruction::CopyHessBase { t, z, v } => {
+        let d = m.dims[v as usize];
+        let (rt, rz) = (m.range(t), m.range(z));
+        let (nb, td) = (d.nb, d.td);
+        let qm = d.qdim / td;
+        if qm == 1 {
+          let zz = rz.start;
+          m.buffer.copy_within(zz..zz + rz.len(), rt.start);
+        } else {
+          // t(i Q + j, j td + k, l) = Z(i, k, l): components as the
+          // values (GetFEM's copy_val_base: k Q + j, inconsistent)
+          let nl = match i {
+            Instruction::CopyValBase { .. } => 1,
+            Instruction::CopyGradBase { .. } => d.n,
+            _ => d.n * d.n,
+          };
+          let s = nb * qm;
+          m.buffer[rt.clone()].fill(0.0);
+          for l in 0..nl {
+            for k in 0..td {
+              for ii in 0..nb {
+                let zv = m.buffer[rz.start + ii + nb * (k + td * l)];
+                for j in 0..qm {
+                  m.buffer[rt.start + ii * qm + j + s * (j * td + k + qm * td * l)] = zv;
+                }
+              }
+            }
+          }
+        }
+      }
+      _ => unreachable!("not an indirect instruction"),
+    }
+    Ok(())
+  }
 }
 
 /// t = a b, N x N (the terms in the order of the general loop)
@@ -2214,26 +2564,10 @@ fn matmul_sq<const N: usize>(tv: &mut [f64], av: &[f64], bv: &[f64]) {
   }
 }
 
-/// opt0_1 for N (GetFEM ga_instruction_contraction_opt0_1_unrolled):
-/// t[k + N (j + s2n i)] = a[i + s1 k] b[j N]
-fn opt01<const N: usize>(tv: &mut [f64], av: &[f64], bv: &[f64]) {
-  let s1 = av.len() / N;
-  let s2n = bv.len() / N / N;
-  let (ta, _) = tv.as_chunks_mut::<N>();
-  let (ba, _) = bv.as_chunks::<N>();
-  for (ii, row) in ta.chunks_exact_mut(s2n).enumerate().take(s1) {
-    let ai: [f64; N] = std::array::from_fn(|k| av[ii + s1 * k]);
-    for (o, b) in row.iter_mut().zip(ba) {
-      let y = b[0];
-      for k in 0..N {
-        o[k] = ai[k] * y;
-      }
-    }
-  }
-}
-
 /// values (gradients, Hessians) of a field of Q copies of a scalar element:
-/// t[q + Q k] = sum_j c[j Q + q] Z[j + nb k] (GetFEM ga_instruction_val)
+/// t[q + Q k] = sum_j c[j Q + q] Z[j + nb k] (GetFEM ga_instruction_val);
+/// inline: the hot path of the field values at every point
+#[inline(always)]
 fn val_scalar<const Q: usize>(tv: &mut [f64], cv: &[f64], zv: &[f64], nb: usize) {
   let (ca, _) = cv.as_chunks::<Q>();
   let (ta, _) = tv.as_chunks_mut::<Q>();
@@ -2248,27 +2582,35 @@ fn val_scalar<const Q: usize>(tv: &mut [f64], cv: &[f64], zv: &[f64], nb: usize)
   }
 }
 
-/// val_scalar for any q: the sums along j by blocks of 4 components
-/// (fixed width: vectorized), then the rest
+/// val_scalar for any q (out of line): 2 x 2 and 3 x 3 fields by their
+/// kernels, the others: the sums along j by blocks of 4 components (fixed
+/// width: vectorized), then the rest
+#[inline(never)]
 fn val_scalar_q(tv: &mut [f64], cv: &[f64], zv: &[f64], nb: usize, q: usize) {
-  for (o, zk) in tv.chunks_exact_mut(q).zip(zv.chunks_exact(nb)) {
-    let (o4, rest) = o.as_chunks_mut::<4>();
-    for (b, ob) in o4.iter_mut().enumerate() {
-      let mut s = [0.0; 4];
-      for (j, &z) in zk.iter().enumerate() {
-        let c = &cv[j * q + 4 * b..][..4];
-        for i in 0..4 {
-          s[i] += c[i] * z;
+  match q {
+    4 => val_scalar::<4>(tv, cv, zv, nb),
+    9 => val_scalar::<9>(tv, cv, zv, nb),
+    _ => {
+      for (o, zk) in tv.chunks_exact_mut(q).zip(zv.chunks_exact(nb)) {
+        let (o4, rest) = o.as_chunks_mut::<4>();
+        for (b, ob) in o4.iter_mut().enumerate() {
+          let mut s = [0.0; 4];
+          for (j, &z) in zk.iter().enumerate() {
+            let c = &cv[j * q + 4 * b..][..4];
+            for i in 0..4 {
+              s[i] += c[i] * z;
+            }
+          }
+          *ob = s;
+        }
+        let i0 = q - rest.len();
+        for (i, s) in rest.iter_mut().enumerate() {
+          *s = zk
+            .iter()
+            .enumerate()
+            .fold(0.0, |s, (j, &z)| s + cv[j * q + i0 + i] * z);
         }
       }
-      *ob = s;
-    }
-    let i0 = q - rest.len();
-    for (i, s) in rest.iter_mut().enumerate() {
-      *s = zk
-        .iter()
-        .enumerate()
-        .fold(0.0, |s, (j, &z)| s + cv[j * q + i0 + i] * z);
     }
   }
 }
@@ -2309,113 +2651,11 @@ fn contract<const I: usize>(tv: &mut [f64], av: &[f64], bv: &[f64]) {
   }
 }
 
-/// opt2_0 for n = N (GetFEM opt2_0_dunrolled): each row of t in one pass,
-/// sum_m x_m b_m in the order of m
-fn opt20<const N: usize>(tv: &mut [f64], av: &[f64], bv: &[f64], q: usize) {
-  let nn = N * q;
-  let (s1, s2) = (av.len() / nn, bv.len() / nn);
-  let (s1q, s1qq, s2qq) = (s1 / q, s1 * q, s2 * q);
-  for ii in 0..s1q {
-    for l in 0..q {
-      let row = &mut tv[s2 * (l + q * ii)..s2 * (l + q * ii + 1)];
-      let x: [f64; N] = std::array::from_fn(|m| av[ii * q + s1qq * m]);
-      let br: [&[f64]; N] = std::array::from_fn(|m| &bv[l * s2 + s2qq * m..l * s2 + s2qq * m + s2]);
-      for (j, o) in row.iter_mut().enumerate() {
-        let mut s = x[0] * br[0][j];
-        for m in 1..N {
-          s += x[m] * br[m][j];
-        }
-        *o = s;
-      }
-    }
-  }
-}
-
-/// opt0_2 for q = Q: row i of t as arrays of Q, array j = sum_m
-/// (a[i + s1 l + s1 Q m])_l b[j Q + s2 Q m] (the first term written)
-fn opt02<const Q: usize>(tv: &mut [f64], av: &[f64], bv: &[f64], n: usize) {
-  let nn = n * Q;
-  let (s1, s2) = (av.len() / nn, bv.len() / nn);
-  let (s1qq, s2qq) = (s1 * Q, s2 * Q);
-  for (ii, row) in tv.chunks_exact_mut(s2).enumerate() {
-    let (ra, _) = row.as_chunks_mut::<Q>();
-    for mm in 0..n {
-      let al: [f64; Q] = std::array::from_fn(|l| av[ii + s1 * l + s1qq * mm]);
-      let (bm, _) = bv[s2qq * mm..s2qq * mm + s2].as_chunks::<Q>();
-      for (o, b) in ra.iter_mut().zip(bm) {
-        let y = b[0];
-        if mm == 0 {
-          for l in 0..Q {
-            o[l] = al[l] * y;
-          }
-        } else {
-          for l in 0..Q {
-            o[l] += al[l] * y;
-          }
-        }
-      }
-    }
-  }
-}
-
-/// opt02 for n = N too (GetFEM's contraction_opt0_2_dunrolled): each entry
-/// summed over m in a register, the same order of operations
-fn opt02n<const N: usize, const Q: usize>(tv: &mut [f64], av: &[f64], bv: &[f64]) {
-  let nn = N * Q;
-  let (s1, s2) = (av.len() / nn, bv.len() / nn);
-  let (s1qq, s2qq) = (s1 * Q, s2 * Q);
-  for (ii, row) in tv.chunks_exact_mut(s2).enumerate() {
-    let al: [[f64; Q]; N] =
-      std::array::from_fn(|m| std::array::from_fn(|l| av[ii + s1 * l + s1qq * m]));
-    let (ra, _) = row.as_chunks_mut::<Q>();
-    for (j, o) in ra.iter_mut().enumerate() {
-      let bm: [f64; N] = std::array::from_fn(|m| bv[j * Q + s2qq * m]);
-      for l in 0..Q {
-        let mut s = al[0][l] * bm[0];
-        for m in 1..N {
-          s += al[m][l] * bm[m];
-        }
-        o[l] = s;
-      }
-    }
-  }
-}
-
-/// opt1_1 for N (1 to 3; GetFEM unrolls too): t viewed as arrays of N,
-/// column c = ii N + k: a[ii N] b[j N] at entry k of array j of the column
-fn opt11<const N: usize>(tv: &mut [f64], av: &[f64], bv: &[f64]) {
-  let (ta, _) = tv.as_chunks_mut::<N>();
-  let (ba, _) = bv.as_chunks::<N>();
-  let ss2 = ba.len() / N;
-  for (c, col) in ta.chunks_exact_mut(ss2).enumerate() {
-    let (ii, k) = (c / N, c % N);
-    let x = av[ii * N];
-    for (y, b) in col.iter_mut().zip(ba) {
-      y[k] = x * b[0];
-    }
-  }
-}
-
-/// the vectorized copy for q = N: t(i N + j, j + N l) = Z(i, l)
-fn copy_vect<const N: usize>(tv: &mut [f64], zv: &[f64], nb: usize, nl: usize) {
-  // column j + N l (N nb rows): Z(i, l) at row i N + j
-  let s = N * nb;
-  for (l, zl) in zv.chunks_exact(nb).take(nl).enumerate() {
-    for j in 0..N {
-      let col = &mut tv[s * (j + N * l)..s * (j + N * l + 1)];
-      for (y, &x) in col.chunks_exact_mut(N).zip(zl) {
-        y[j] = x;
-      }
-    }
-  }
-}
-
-/// C = op(A) op(B) (column-major, as dgemm with alpha 1, beta 0): from
+/// C = A op(B) (column-major, as dgemm with alpha 1, beta 0): from
 /// GEMM_SMALL multiply-adds by the libxsmm kernel of the shape; below (the
 /// call costs more than the product) or without a kernel by a plain loop
 #[allow(clippy::too_many_arguments)]
 fn gemm(
-  ta: bool,
   tb: bool,
   (m, n, k): (usize, usize, usize),
   a: &[f64],
@@ -2428,15 +2668,15 @@ fn gemm(
   const GEMM_SMALL: usize = 512;
   if m * n * k >= GEMM_SMALL {
     // a tail call: the loop below keeps its registers
-    return gemm_large((ta, tb), (m, n, k), a, lda, b, ldb, c, ldc);
+    return gemm_large(tb, (m, n, k), a, lda, b, ldb, c, ldc);
   }
-  gemm_loop((ta, tb), (m, n, k), a, lda, b, ldb, c, ldc);
+  gemm_loop(tb, (m, n, k), a, lda, b, ldb, c, ldc);
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn gemm_large(
-  (ta, tb): (bool, bool),
+  tb: bool,
   (m, n, k): (usize, usize, usize),
   a: &[f64],
   lda: usize,
@@ -2446,7 +2686,7 @@ fn gemm_large(
   ldc: usize,
 ) {
   let s = GemmShape {
-    ta,
+    ta: false,
     tb,
     m,
     n,
@@ -2457,15 +2697,17 @@ fn gemm_large(
     accumulate: false,
   };
   if !kernel_gemm(&s, a, b, c) {
-    gemm_loop((ta, tb), (m, n, k), a, lda, b, ldb, c, ldc);
+    gemm_loop(tb, (m, n, k), a, lda, b, ldb, c, ldc);
   }
 }
 
-/// C = op(A) op(B) by a plain loop
+/// C = A op(B) by a plain loop, the inner loop contiguous (vectorized):
+/// one row (m = 1, MatrixMultSpec's blocks) along the rows of B^T or as dot
+/// products with the columns of B, else columns of C as sums of columns of A
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn gemm_loop(
-  (ta, tb): (bool, bool),
+  tb: bool,
   (m, n, k): (usize, usize, usize),
   a: &[f64],
   lda: usize,
@@ -2474,14 +2716,39 @@ fn gemm_loop(
   c: &mut [f64],
   ldc: usize,
 ) {
-  // strides of op(A) (i, l) and op(B) (l, j)
-  let (sai, sal) = if ta { (lda, 1) } else { (1, lda) };
-  let (sbl, sbj) = if tb { (ldb, 1) } else { (1, ldb) };
+  // one row: ldc = m = 1 (all callers pass ldc = m)
+  if m == 1 {
+    debug_assert_eq!(ldc, 1);
+    let c = &mut c[..n];
+    if !tb {
+      for (j, o) in c.iter_mut().enumerate() {
+        let bj = &b[ldb * j..ldb * j + k];
+        *o = (0..k).map(|l| a[lda * l] * bj[l]).sum();
+      }
+      return;
+    }
+    c.fill(0.0);
+    for l in 0..k {
+      let x = a[lda * l];
+      c.iter_mut()
+        .zip(&b[ldb * l..ldb * l + n])
+        .for_each(|(o, y)| *o += x * y);
+    }
+    return;
+  }
   for j in 0..n {
-    for i in 0..m {
-      c[i + j * ldc] = (0..k)
-        .map(|l| a[i * sai + l * sal] * b[l * sbl + j * sbj])
-        .sum();
+    let cj = &mut c[ldc * j..ldc * j + m];
+    if k == 0 {
+      cj.fill(0.0);
+    }
+    for l in 0..k {
+      let y = if tb { b[j + ldb * l] } else { b[l + ldb * j] };
+      let col = cj.iter_mut().zip(&a[lda * l..lda * l + m]);
+      if l == 0 {
+        col.for_each(|(o, x)| *o = x * y);
+      } else {
+        col.for_each(|(o, x)| *o += x * y);
+      }
     }
   }
 }
@@ -2536,8 +2803,9 @@ pub(crate) struct GeoCtx {
 }
 
 impl GeoCtx {
-  /// K, B, J at point ip of the precomputation
-  pub fn at(&mut self, gp: &GeoPrecomp, ip: usize) -> Result<()> {
+  /// K, J at point ip of the precomputation, and B if with_b (else B is
+  /// left as it was, NaN in debug builds)
+  pub fn at(&mut self, gp: &GeoPrecomp, ip: usize, with_b: bool) -> Result<()> {
     let (n, p) = (self.n, self.p);
     if self.k.len() != n * p {
       self.k.resize(n * p, 0.0);
@@ -2549,8 +2817,17 @@ impl GeoCtx {
       (n, self.g.ncols(), p),
       &mut self.k,
     );
-    self.j = pseudo_inverse_small(&self.k, n, p, &mut self.b)
-      .map_err(|_| Error::InvalidArgument("singular geometric transformation".into()))?;
+    let singular = || Error::InvalidArgument("singular geometric transformation".into());
+    if with_b || n != p {
+      self.j = pseudo_inverse_small(&self.k, n, p, &mut self.b).map_err(|_| singular())?;
+    } else {
+      self.j = lu_det(&self.k, n);
+      if self.j == 0.0 {
+        return Err(singular());
+      }
+      #[cfg(debug_assertions)]
+      self.b.fill(f64::NAN);
+    }
     Ok(())
   }
 
@@ -2603,9 +2880,6 @@ pub(crate) struct CompileCtx<'a> {
   pub fixed: &'a dyn Fn(&str) -> Option<Vec<f64>>,
   /// inputs of an expression function (t, u)
   pub inputs: &'a [&'a str],
-  /// qdim > 1 on scalar elements everywhere (GetFEM:
-  /// is_uniformly_vectorized)
-  pub vectorized: &'a dyn Fn(&str) -> bool,
   /// an interpolate transformation (None: not ported)
   pub trans: &'a TransFn<'a>,
   /// derivative of the target point of a transformation w.r.t. a variable
@@ -2614,6 +2888,10 @@ pub(crate) struct CompileCtx<'a> {
   /// an internal variable, condensed in this assembly (false everywhere:
   /// no condensation)
   pub internal: &'a dyn Fn(&str) -> bool,
+  /// factored terms (ga/factor.rs): the sizes of the parts of the
+  /// stand-ins of test functions 1 and 2, whose tensors are sized by the
+  /// stand-in
+  pub stand_ins: [Option<&'a [factor::Part]>; 2],
 }
 
 /// The instruction set of an expression function (GetFEM: ga_function), None
@@ -2639,57 +2917,17 @@ fn compile_body(name: &str, cx: &CompileCtx) -> Option<GaFunction> {
     defs: &d,
     fixed: cx.fixed,
     inputs: names,
-    vectorized: cx.vectorized,
     trans: cx.trans,
     trans_der: cx.trans_der,
     internal: cx.internal,
+    stand_ins: [None, None],
   };
   GaFunction::new(&tree, &cx2, &vec![1; names.len()])
 }
 
 /// the tensor of node i (instructions appended, children first, as
 /// ga_compile_node), None if not ported
-impl InstructionSet {
-  fn sp(&self, s: u32) -> (u8, u8, u8) {
-    self.sparsity.get(s as usize).copied().unwrap_or((0, 0, 0))
-  }
-
-  fn set_sp(&mut self, s: u32, v: (u8, u8, u8)) {
-    let k = s as usize;
-    if self.sparsity.len() <= k {
-      self.sparsity.resize(k + 1, (0, 0, 0));
-    }
-    self.sparsity[k] = v;
-  }
-
-  /// The contraction t = a . b of size n, its instruction chosen by the
-  /// sparsity of a, b
-  fn contraction_switch(&mut self, t: u32, a: u32, b: u32, n: u32) -> Instruction {
-    let (sa, sb) = (self.sp(a), self.sp(b));
-    if sa.0 == 1 && sb.0 == 1 && sa.1 as u32 == n && sb.1 as u32 == n {
-      self.set_sp(t, (10, sa.1, 0));
-      return Instruction::ContractionOpt11 { t, a, b, nn: n };
-    }
-    if sa.0 == 2 && sb.0 == 2 && sa.1 == sb.1 && sa.2 == sb.2 && (sa.1 as u32) * (sa.2 as u32) == n
-    {
-      self.set_sp(t, (10, sa.1, 0));
-      let nq = sa.2 as u32 | (sa.1 as u32) << 16;
-      return Instruction::ContractionOpt22 { t, a, b, nq };
-    }
-    if sb.0 == 1 {
-      return Instruction::ContractionOpt01 { t, a, b, nn: n };
-    }
-    if sb.0 == 2 && (sb.1 as u32) * (sb.2 as u32) == n {
-      let nq = sb.2 as u32 | (sb.1 as u32) << 16;
-      return Instruction::ContractionOpt02 { t, a, b, nq };
-    }
-    if sa.0 == 2 && (sa.1 as u32) * (sa.2 as u32) == n {
-      let nq = sa.2 as u32 | (sa.1 as u32) << 16;
-      return Instruction::ContractionOpt20 { t, a, b, nq };
-    }
-    Instruction::Contraction { t, a, b, i: n }
-  }
-}
+impl InstructionSet {}
 
 /// A node without its children, the ids of its children: equal signatures,
 /// equal subtrees (GetFEM compares subtrees with the same hash,
@@ -2706,42 +2944,89 @@ struct Sig {
 }
 
 impl InstructionSet {
-  /// the ids of the subtrees of t (children first, one pass)
-  fn subtree_ids(&mut self, t: &Tree) -> Vec<u32> {
-    let mut ids = vec![NONE; t.n.len()];
-    fn visit(t: &Tree, i: usize, gis: &mut InstructionSet, ids: &mut [u32]) {
-      let n = &t.n[i];
-      for &c in &n.children {
-        visit(t, c, gis, ids);
-      }
-      let sig = Sig {
+  /// the ids of the subtrees of t (children first, one pass), and of
+  /// their mirrors (test functions 1 and 2 swapped)
+  fn subtree_ids(&mut self, t: &Tree) -> (Vec<u32>, Vec<u32>) {
+    let mut ids = (vec![NONE; t.n.len()], vec![NONE; t.n.len()]);
+    fn sig(n: &crate::semantic::Node, children: Vec<u32>, mirror: bool) -> Sig {
+      let (t1, t2, i1, i2) = if mirror {
+        (
+          &n.name_test2,
+          &n.name_test1,
+          &n.interp_test2,
+          &n.interp_test1,
+        )
+      } else {
+        (
+          &n.name_test1,
+          &n.name_test2,
+          &n.interp_test1,
+          &n.interp_test2,
+        )
+      };
+      Sig {
         ty: n.ty,
         names: [
           n.name.clone(),
-          n.name_test1.clone(),
-          n.name_test2.clone(),
-          n.interp_test1.clone(),
-          n.interp_test2.clone(),
+          t1.clone(),
+          t2.clone(),
+          i1.clone(),
+          i2.clone(),
           n.interpolate_name.clone(),
           n.interpolate_name_der.clone(),
           n.elementary_name.clone(),
           n.elementary_target.clone(),
         ],
-        test: n.test,
+        test: match (mirror, n.test) {
+          (true, 1) => 2,
+          (true, 2) => 1,
+          _ => n.test,
+        },
         der: (n.der1, n.der2, n.nbc1),
         sizes: n.sizes.clone(),
-        data: if matches!(n.ty, Ty::Constant) {
+        // the nodes whose value is their data (a stand-in: the identity on
+        // its part)
+        data: if matches!(
+          n.ty,
+          Ty::Constant
+            | Ty::Field {
+              src: Src::StandIn,
+              ..
+            }
+        ) {
           n.data.iter().map(|x| x.to_bits()).collect()
         } else {
           vec![]
         },
-        children: n.children.iter().map(|&c| ids[c]).collect(),
-      };
-      let next = gis.sigs.len() as u32;
-      ids[i] = *gis.sigs.entry(sig).or_insert(next);
+        children,
+      }
     }
-    if let Some(r) = t.root {
-      visit(t, r, self, &mut ids);
+    // post-order by an explicit stack (each node once, children first; the
+    // depth of the tree does not reach the call stack)
+    let mut stack: Vec<(usize, bool)> = t.root.map(|r| (r, false)).into_iter().collect();
+    while let Some((i, done)) = stack.pop() {
+      let n = &t.n[i];
+      if !done {
+        stack.push((i, true));
+        stack.extend(n.children.iter().rev().map(|&c| (c, false)));
+        continue;
+      }
+      for mirror in [false, true] {
+        let ch = n
+          .children
+          .iter()
+          .map(|&c| if mirror { ids.1[c] } else { ids.0[c] });
+        let next = self.sigs.len() as u32;
+        let id = *self
+          .sigs
+          .entry(sig(n, ch.collect(), mirror))
+          .or_insert(next);
+        if mirror {
+          ids.1[i] = id;
+        } else {
+          ids.0[i] = id;
+        }
+      }
     }
     ids
   }
@@ -2750,15 +3035,31 @@ impl InstructionSet {
 fn node(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Option<TensorId> {
   // the subtree ids of t, computed on its first node, dropped with it
   let ptr = t as *const Tree as usize;
-  let own = !gis.trees.iter().any(|(q, _)| *q == ptr);
+  let own = !gis.trees.iter().any(|(q, ..)| *q == ptr);
   if own {
-    let ids = gis.subtree_ids(t);
-    gis.trees.push((ptr, ids));
+    let (ids, mids) = gis.subtree_ids(t);
+    gis.trees.push((ptr, ids, mids));
   }
-  let k = gis.trees.iter().rev().find(|(q, _)| *q == ptr).unwrap().1[i];
+  let (_, ids, mids) = gis.trees.iter().rev().find(|(q, ..)| *q == ptr).unwrap();
+  let (k, km) = (ids[i], mids[i]);
+  let n = &t.n[i];
   let s = match gis.node_list.get(&k) {
     Some(&s) => Some(s),
+    // one test function, the mirror compiled: the same values (as the
+    // copies of the test functions), its storage
+    None if (n.test == 1 || n.test == 2) && gis.node_list.contains_key(&km) => {
+      let s0 = gis.node_list[&km];
+      let s = node_out(t, i, gis, cx);
+      if let Some(s) = s {
+        gis.alias.insert(s, *gis.alias.get(&s0).unwrap_or(&s0));
+        gis.node_list.insert(k, s);
+      }
+      s
+    }
     None => {
+      if matches!(n.ty, Ty::Op(_)) {
+        op_children_first(t, i, gis, cx)?;
+      }
       let s = node_new(t, i, gis, cx);
       if let Some(s) = s {
         gis.node_list.insert(k, s);
@@ -2772,39 +3073,90 @@ fn node(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Option
   s
 }
 
+/// The operator chains under the operator node i (sums, products: as deep as
+/// their length) compiled children first, by an explicit stack: node_new's
+/// recursion then stays as deep as the other constructs. An operator
+/// compiles its children first and in order, so the instructions come in the
+/// same order; nodes already compiled are not walked again (linear).
+fn op_children_first(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Option<()> {
+  let ptr = t as *const Tree as usize;
+  let pending = |gis: &InstructionSet, c: usize| {
+    let ids = &gis.trees.iter().rev().find(|(q, ..)| *q == ptr).unwrap().1;
+    !gis.node_list.contains_key(&ids[c])
+  };
+  let mut stack: Vec<(usize, bool)> = t.n[i]
+    .children
+    .iter()
+    .rev()
+    .filter(|&&c| pending(gis, c))
+    .map(|&c| (c, false))
+    .collect();
+  while let Some((j, done)) = stack.pop() {
+    let nj = &t.n[j];
+    if done || !matches!(nj.ty, Ty::Op(_)) {
+      node(t, j, gis, cx)?;
+      continue;
+    }
+    stack.push((j, true));
+    let ch = nj.children.iter().rev().filter(|&&c| pending(gis, c));
+    stack.extend(ch.map(|&c| (c, false)).collect::<Vec<_>>());
+  }
+  Some(())
+}
+
+/// the result tensor of node i: sized by the test functions if any
+fn node_out(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Option<TensorId> {
+  let n = &t.n[i];
+  if n.test == 0 {
+    return Some(gis.zeros(n.data.len()));
+  }
+  let tv = |gis: &mut InstructionSet, name: &str, tr: &str, side: usize| -> Option<u32> {
+    if name.is_empty() {
+      return Some(NONE);
+    }
+    if let Some(sz) = cx.stand_ins[side] {
+      return Some(gis.stand_in(name, sz));
+    }
+    match cx.defs.var(name)?.support {
+      Support::Fem { .. } if !tr.is_empty() => Some(gis.var_key(VarKey::of(name, tr))),
+      Support::Fem { .. } | Support::Fixed | Support::ImData if tr.is_empty() => {
+        Some(gis.var(name))
+      }
+      _ => None,
+    }
+  };
+  let (t1, t2) = (
+    tv(gis, &n.name_test1, &n.interp_test1, 0)?,
+    tv(gis, &n.name_test2, &n.interp_test2, 1)?,
+  );
+  Some(gis.shaped(Shape::Test {
+    proper: n.tensor_proper_size() as u32,
+    t1,
+    t2,
+  }))
+}
+
 fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Option<TensorId> {
   let n = &t.n[i];
   let size = n.data.len();
   let ch = n.children.clone();
-  let ins = |gis: &mut InstructionSet, x: Instruction| gis.instructions.push(x);
-  // the result tensor: sized by the test functions if any
-  let out = |gis: &mut InstructionSet| -> Option<u32> {
-    if n.test == 0 {
-      return Some(gis.zeros(size));
-    }
-    let tv = |gis: &mut InstructionSet, name: &str, tr: &str| -> Option<u32> {
-      if name.is_empty() {
-        return Some(NONE);
-      }
-      match cx.defs.var(name)?.support {
-        Support::Fem { .. } if !tr.is_empty() => Some(gis.var(&interp_key(name, tr))),
-        Support::Fem { .. } | Support::Fixed | Support::ImData if tr.is_empty() => {
-          Some(gis.var(name))
-        }
-        _ => None,
-      }
-    };
-    let (t1, t2) = (
-      tv(gis, &n.name_test1, &n.interp_test1)?,
-      tv(gis, &n.name_test2, &n.interp_test2)?,
-    );
-    Some(gis.shaped(Shape::Test {
-      proper: n.tensor_proper_size() as u32,
-      t1,
-      t2,
-    }))
-  };
+  let ins = |gis: &mut InstructionSet, x: Instruction| gis.add_point_instruction(x);
+  let out = |gis: &mut InstructionSet| node_out(t, i, gis, cx);
   Some(match n.ty {
+    // the stand-in of a test function (factored terms): the identity, a
+    // constant of the stand-in's size
+    Ty::Field {
+      src: Src::StandIn, ..
+    } => {
+      let sz = cx.stand_ins[usize::from(n.test == 2)]?;
+      gis.stand_in(&n.name, sz);
+      let td = n.data.len() / n.tensor_proper_size().max(1);
+      let c = gis.const_tensor(&n.data);
+      if let Shape::Fixed { first_dim, .. } = &mut gis.shapes[c as usize] {
+        *first_dim = td as u32;
+      }
+      c
+    }
     Ty::InterpEltK | Ty::InterpEltB if n.test == 0 => {
       let tr = gis.tr(&n.interpolate_name)?;
       let s = gis.zeros(size);
@@ -2834,7 +3186,7 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
         return None;
       }
       let _ = gis.tr(&n.interpolate_name)?;
-      let v = gis.var(&interp_key(&n.name, &n.interpolate_name));
+      let v = gis.var_key(VarKey::of(&n.name, &n.interpolate_name));
       let s = if test { out(gis)? } else { gis.zeros(size) };
       let der = match der {
         Der::Val => 0,
@@ -2857,30 +3209,15 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
       s
     }
     // the derivative of the target point, compiled at the source point
-    Ty::InterpolateDerivative => {
+    // (contact: written on the test functions, rewrite::derivatives)
+    Ty::InterpDerCoef => {
       let tr = gis.tr(&n.interpolate_name_der)?;
-      if gis.contact[tr as usize] {
-        gis.trans_ders[tr as usize] = true;
-        let key = if n.interpolate_name.is_empty() {
-          n.name.clone()
-        } else {
-          interp_key(&n.name, &n.interpolate_name)
-        };
-        let v = gis.var(&key);
-        let s = out(gis)?;
-        ins(gis, Instruction::TransDer { t: s, tr, v });
-        return Some(s);
-      }
-      match (cx.trans_der)(&n.interpolate_name_der, &n.name, &n.interpolate_name)? {
-        Some(d) => {
-          let r = d.root?;
-          if d.n[r].sizes != n.sizes {
-            return None;
-          }
-          node(&d, r, gis, cx)?
-        }
-        None => out(gis)?,
-      }
+      gis.trans_ders[tr as usize] = true;
+      let v = gis.var_key(VarKey::of(&n.name, &n.interpolate_name));
+      let s = gis.zeros(size);
+      let part = n.der1 as u32;
+      ins(gis, Instruction::TransDer { t: s, tr, v, part });
+      s
     }
     Ty::InterpolateFilter => {
       let tr = gis.tr_filter(&n.interpolate_name)?;
@@ -2944,18 +3281,7 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
         }
       }
       let (vs, vd) = (gis.var(v), gis.var(dest));
-      let key = (n.elementary_name.clone(), vs, vd);
-      let m = match gis.elts.iter().position(|e| *e == key) {
-        Some(e) => gis.elt_mats[e],
-        None => {
-          let m = gis.shaped(Shape::ElemMat(vd, vs));
-          gis.elts.push(key);
-          gis.elt_mats.push(m);
-          let e = (gis.elts.len() - 1) as u32;
-          gis.elt_instructions.push(Instruction::EltTrans { m, e });
-          m
-        }
-      };
+      let m = gis.elem_mat(&n.elementary_name, vs, vd);
       if test {
         // the tests of dest mapped onto the DOFs of v
         let sd = gis.shaped(Shape::Test {
@@ -2963,7 +3289,7 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
           t1: vd,
           t2: NONE,
         });
-        gis.copy_test(cx, vd, der, 0, sd, n3(&n.sizes))?;
+        gis.copy_test(vd, der, 0, sd);
         let s = out(gis)?;
         ins(
           gis,
@@ -2987,7 +3313,8 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
       }
     }
     Ty::Constant if n.test == 0 => gis.const_tensor(&n.data),
-    Ty::Zero if n.test == 0 => gis.zeros(size),
+    // (with test functions: a zero derivative of a transformation)
+    Ty::Zero => out(gis)?,
     Ty::EltSize => {
       gis.needs_elt_size = true;
       let s = gis.zeros(size);
@@ -2996,6 +3323,7 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
     }
     Ty::EltK | Ty::EltB => {
       gis.needs_kb = true;
+      gis.needs_b = true;
       let s = gis.zeros(size);
       ins(
         gis,
@@ -3009,6 +3337,7 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
     }
     Ty::EltCurvature => {
       gis.needs_curvature = true;
+      gis.needs_b = true;
       let s = gis.zeros(size);
       ins(gis, Instruction::EltCurvature { t: s });
       s
@@ -3036,6 +3365,7 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
     }
     Ty::Normal => {
       gis.needs_normal = true;
+      gis.needs_b = true;
       let s = gis.zeros(size);
       ins(gis, Instruction::Normal { t: s });
       s
@@ -3053,6 +3383,9 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
         Support::Fixed | Support::ImData
       ) && der == Der::Val
       {
+        let vi = gis.var(&n.name);
+        let td = n.data.len() / n.tensor_proper_size().max(1);
+        gis.static_tdim.insert(vi, td);
         return Some(gis.const_tensor(&n.data));
       }
       if !matches!(cx.defs.var(&n.name)?.support, Support::Fem { .. }) {
@@ -3064,11 +3397,9 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
         // the other test function of the variable: its copy's storage
         Some(&s0) => {
           gis.alias.insert(s, s0);
-          let sp = gis.sp(s0);
-          gis.set_sp(s, sp);
         }
         None => {
-          gis.copy_test(cx, vi, der, side, s, n3(&n.sizes))?;
+          gis.copy_test(vi, der, side, s);
           gis.tests_copied.insert((vi, der, side), s);
         }
       }
@@ -3133,8 +3464,6 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
           let s = out(gis)?;
           let m1 = gis.const_tensor(&[-1.0]);
           ins(gis, Instruction::ScalarMult { t: s, a, c: m1 });
-          let sp = gis.sp(a);
-          gis.set_sp(s, sp);
           s
         }
         // a shallow copy for a scalar (GetFEM: set_to_copy)
@@ -3378,24 +3707,6 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
               }
             }
           };
-          // sparsity: kept by scalar factors and sums (GetFEM), chosen by
-          // the contractions
-          let x = match x {
-            Instruction::Contraction { t, a, b, i } => gis.contraction_switch(t, a, b, i),
-            Instruction::ScalarMult { a, .. } | Instruction::ScalarDiv { a, .. } => {
-              let sp = gis.sp(a);
-              gis.set_sp(s, sp);
-              x
-            }
-            Instruction::Add { a, b, .. } | Instruction::Sub { a, b, .. } => {
-              if gis.sp(a) == gis.sp(b) {
-                let sp = gis.sp(a);
-                gis.set_sp(s, sp);
-              }
-              x
-            }
-            _ => x,
-          };
           ins(gis, x);
           s
         }
@@ -3465,17 +3776,8 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
           ins(gis, x);
           s
         }
-        // the same values (GetFEM: copy_tensor); shared when no sparsity
-        Ty::Reshape => {
-          let a = node(t, ch[1], gis, cx)?;
-          if gis.sp(a).0 == 0 {
-            a
-          } else {
-            let s = out(gis)?;
-            ins(gis, Instruction::Copy { t: s, a });
-            s
-          }
-        }
+        // the same values (GetFEM: copy_tensor), shared
+        Ty::Reshape => node(t, ch[1], gis, cx)?,
         Ty::Operator if ch.len() <= 3 => {
           let op = cx.defs.operators.get(&f.name)?.clone();
           let a = node(t, ch[1], gis, cx)?;
@@ -3485,6 +3787,26 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
             NONE
           };
           let s = gis.zeros(size);
+          // the value of a built-in on a vector or a square matrix: called
+          // directly (not the Cauchy-Green tensors: rectangular)
+          let n = t.n[ch[1]].sizes.first().copied().unwrap_or(1);
+          let direct = crate::operators::Builtin::of_name(&f.name).filter(|bi| {
+            use crate::operators::Builtin as B;
+            (f.der1, f.der2) == (0, 0)
+              && n < 1 << 24
+              && !matches!(
+                bi,
+                B::RightCauchyGreen | B::LeftCauchyGreen | B::GreenLagrangian
+              )
+          });
+          if let Some(bi) = direct {
+            let k = crate::operators::BUILTINS
+              .iter()
+              .position(|x| x.name() == bi.name());
+            let f = k? as u32 | (n as u32) << 8;
+            ins(gis, Instruction::BuiltinValue { t: s, a, b, f });
+            return Some(s);
+          }
           let shapes = ch[1..].iter().map(|&c| t.n[c].sizes.clone()).collect();
           gis.nonlins.push(NlCall {
             op,
@@ -3677,9 +3999,33 @@ fn node_new(t: &Tree, i: usize, gis: &mut InstructionSet, cx: &CompileCtx) -> Op
   })
 }
 
-/// A variable on the target elements of a transformation (its own tests).
-pub(crate) fn interp_key(var: &str, tr: &str) -> String {
-  format!("{var}\u{1}{tr}")
+/// A variable of an instruction set: a variable of the workspace, a
+/// variable on the target elements of a transformation (its own tests), or
+/// the stand-in of the test functions of a variable (factored terms: a
+/// fixed-size variable of their proper shape)
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum VarKey {
+  Var(String),
+  Interp(String, String),
+  StandIn(String, Vec<factor::Part>),
+}
+
+impl VarKey {
+  /// the variable name on the transformation tr (none if empty)
+  pub(crate) fn of(name: &str, tr: &str) -> Self {
+    if tr.is_empty() {
+      VarKey::Var(name.to_string())
+    } else {
+      VarKey::Interp(name.to_string(), tr.to_string())
+    }
+  }
+
+  /// the name of the variable
+  pub(crate) fn name(&self) -> &str {
+    match self {
+      VarKey::Var(n) | VarKey::Interp(n, _) | VarKey::StandIn(n, _) => n,
+    }
+  }
 }
 
 /// An expression of fixed-size inputs evaluated at a point, without fields
@@ -3733,7 +4079,7 @@ impl Ext for NoExt {
   fn trans_call(&mut self, _: usize, _: &[f64], _: &[f64], _: bool, _: bool) -> Result<()> {
     Ok(())
   }
-  fn trans_der(&mut self, _: usize, _: usize, _: &mut [f64]) -> Result<()> {
+  fn trans_der(&mut self, _: usize, _: usize, _: usize, _: &mut [f64]) -> Result<()> {
     Ok(())
   }
   fn trans_status(&self, _: usize) -> usize {
@@ -3746,6 +4092,10 @@ impl Ext for NoExt {
     Ok(())
   }
   fn interp_elt(&self, _: usize, _: bool, _: &mut [f64]) {}
+  fn interp_base(&mut self, _: usize, _: u8, _: &mut [f64]) -> Result<()> {
+    Ok(())
+  }
+
   fn interp_field(&mut self, _: usize, _: u8, _: bool, _: &mut [f64]) -> Result<()> {
     Ok(())
   }
@@ -3782,7 +4132,7 @@ impl GaFunction {
     let mut dims = vec![];
     for v in &gis.vars {
       // the tests of an input (derivatives)
-      let i = cx.inputs.iter().position(|x| x == v)?;
+      let i = cx.inputs.iter().position(|x| *x == v.name())?;
       dims.push(VarDims {
         nb: sizes[i],
         td: 1,
@@ -3855,11 +4205,14 @@ pub(crate) fn compile_scalar(trees: &[Tree], cx: &CompileCtx) -> Option<Instruct
     gis.instructions.push(Instruction::AddToCoeff { a });
   }
   gis.scalar = true;
+  gis.remove_dead();
   Some(gis)
 }
 
 /// A matrix assembly (order 2), if all is ported.
 pub(crate) fn compile_matrix(trees: &[Tree], cx: &CompileCtx) -> Option<InstructionSet> {
+  let cd = derivatives(trees, cx)?;
+  let trees = cd.as_deref().unwrap_or(trees);
   let rw = rewrite::all(trees);
   let trees = rw.as_deref().unwrap_or(trees);
   #[cfg(test)]
@@ -3867,28 +4220,40 @@ pub(crate) fn compile_matrix(trees: &[Tree], cx: &CompileCtx) -> Option<Instruct
   let mut gis = InstructionSet::default();
   gis.transformations(trees, cx)?;
   let mut blocks = CondensationBlocks::default();
-  for t in trees {
+  // the test functions replaced by their stand-ins: A per term, summed per
+  // test functions, then Z1 A Z2^T; with an internal variable on one side
+  // (its own tests), the sums are the blocks of the condensation (not with
+  // internal variables on both sides: small, condensed as they are)
+  let both_internal = |t: &Tree| {
+    let n = t.root.map(|r| &t.n[r]);
+    n.is_none_or(|n| (cx.internal)(&n.name_test1) && (cx.internal)(&n.name_test2))
+  };
+  let (group_of, mut groups) = factor::groups(trees, cx, 2, |t| !both_internal(t));
+  let is_q = |s: &factor::Side| (cx.internal)(s.var.name());
+  factor::unify_condensed(&mut groups, is_q);
+  let mut sums: Vec<FactorSum> = groups.iter().map(|_| FactorSum::default()).collect();
+  for (t, g) in trees.iter().zip(&group_of) {
     let r = t.root?;
     let n = &t.n[r];
     if n.test != 3 || n.tensor_proper_size() != 1 {
       return None;
     }
-    let a = node(t, r, &mut gis, cx)?;
-    let key = |v: &str, tr: &str| {
-      if tr.is_empty() {
-        v.to_string()
-      } else {
-        interp_key(v, tr)
+    if !g.is_empty() {
+      for (g, only) in g {
+        gis.factored_term(t, cx, &groups[*g], only, &mut sums[*g])?;
       }
-    };
+      continue;
+    }
+    let a = node(t, r, &mut gis, cx)?;
     let (v1, v2) = (
-      gis.var(&key(&n.name_test1, &n.interp_test1)),
-      gis.var(&key(&n.name_test2, &n.interp_test2)),
+      gis.var_key(VarKey::of(&n.name_test1, &n.interp_test1)),
+      gis.var_key(VarKey::of(&n.name_test2, &n.interp_test2)),
     );
-    // terms with internal tests: the blocks of the condensation
+    // internal tests on both sides: a block of the condensation (on one
+    // side only, not factored: not ported)
     let (q1, q2) = ((cx.internal)(&n.name_test1), (cx.internal)(&n.name_test2));
     if q1 || q2 {
-      if !(n.interp_test1.is_empty() && n.interp_test2.is_empty()) {
+      if !(q1 && q2) {
         return None;
       }
       blocks.add(&mut gis, (v1, q1), (v2, q2), a);
@@ -3906,30 +4271,95 @@ pub(crate) fn compile_matrix(trees: &[Tree], cx: &CompileCtx) -> Option<Instruct
     }
     let e = gis.nb_elems as u32;
     gis.nb_elems += 1;
-    let sp = gis.sp(a);
     gis
       .instructions
-      .push(if sp.0 == 10 && (sp.1 == 2 || sp.1 == 3) {
-        Instruction::MatAssemblyOpt10 { t: a, v1, v2, e }
-      } else {
-        Instruction::MatAssembly { t: a, v1, v2, e }
-      });
+      .push(Instruction::MatAssembly { t: a, v1, v2, e });
   }
-  blocks.condense(&mut gis);
-  gis.fuse();
+  for (g, a) in groups.iter().zip(sums) {
+    if g.iter().any(is_q) {
+      blocks.add_factored(&mut gis, g, a, is_q)?;
+    } else {
+      gis.factored_assembly(g, a, false);
+    }
+  }
+  blocks.condense(&mut gis)?;
+  gis.remove_dead();
   Some(gis)
+}
+
+/// The coefficients of the factored terms of a group: the sum of their A
+/// (C; NONE: none), the separable ones as their vectors [c1, c2]
+struct FactorSum {
+  a: TensorId,
+  rank1: Vec<[TensorId; 2]>,
+}
+
+impl FactorSum {
+  /// a added to the sum of the A (C)
+  fn add(&mut self, gis: &mut InstructionSet, a: TensorId) {
+    self.a = if self.a == NONE {
+      a
+    } else {
+      let s = gis.like(a);
+      gis.add_point_instruction(Instruction::Add {
+        t: s,
+        a: self.a,
+        b: a,
+      });
+      s
+    };
+  }
+}
+
+impl Default for FactorSum {
+  fn default() -> Self {
+    FactorSum {
+      a: NONE,
+      rank1: vec![],
+    }
+  }
 }
 
 /// The blocks K_QQ, K_QJ, K_IQ of the condensation (GetFEM ga_compile with
 /// condensation): per pair of variables (row, internal; column, internal),
 /// the tensor accumulating the unweighted point tensors
 #[derive(Default)]
-struct CondensationBlocks(std::collections::BTreeMap<(VarRole, VarRole), u32>);
+struct CondensationBlocks(
+  std::collections::BTreeMap<(VarRole, VarRole), u32>,
+  /// the factored finite element sides: of the rows of K_IQ, of the
+  /// columns of K_QJ (by variable)
+  std::collections::BTreeMap<(u32, bool), factor::Side>,
+);
 
 /// a variable of the instruction set and whether it is internal
 type VarRole = (u32, bool);
 
 impl CondensationBlocks {
+  /// the factored block of a group (an internal variable on one side, its
+  /// own tests; the other one by its stand-in), its finite element side
+  /// kept
+  fn add_factored(
+    &mut self,
+    gis: &mut InstructionSet,
+    g: &[factor::Side],
+    acc: FactorSum,
+    is_q: impl Fn(&factor::Side) -> bool,
+  ) -> Option<()> {
+    if g.len() != 2 || !acc.rank1.is_empty() || acc.a == NONE {
+      return None;
+    }
+    let (q0, q1) = (is_q(&g[0]), is_q(&g[1]));
+    let k = usize::from(q0);
+    if q0 == q1 || !g[k].base || g[k].elem.is_some() {
+      return None;
+    }
+    let (v0, v1) = (gis.var_key(g[0].var.clone()), gis.var_key(g[1].var.clone()));
+    let fv = if k == 0 { v0 } else { v1 };
+    self.1.insert((fv, k == 1), g[k].clone());
+    self.add(gis, (v0, q0), (v1, q1), acc.a);
+    Some(())
+  }
+
   fn add(&mut self, gis: &mut InstructionSet, r: (u32, bool), c: (u32, bool), a: u32) {
     match self.0.get(&(r, c)) {
       Some(&b) => gis.instructions.push(Instruction::AddTo { t: b, a }),
@@ -3944,10 +4374,15 @@ impl CondensationBlocks {
   /// clusters of directly coupled internal variables (merged when they
   /// share one), then per cluster the condensation and the corrections
   /// of the rows coupled to it
-  fn condense(&self, gis: &mut InstructionSet) {
+  fn condense(&self, gis: &mut InstructionSet) -> Option<()> {
     if self.0.is_empty() {
-      return;
+      return Some(());
     }
+    // the corrections, as factored terms: per (row, column) of the
+    // condensed system the sum of the clusters' A, per row their C
+    let mut mats: std::collections::BTreeMap<(u32, u32), FactorSum> = Default::default();
+    let mut vecs: std::collections::BTreeMap<u32, FactorSum> = Default::default();
+    let side = |v: u32, col: bool| self.1.get(&(v, col));
     // union-find over the internal variables
     let mut parent: std::collections::BTreeMap<u32, u32> = Default::default();
     fn find(pa: &mut std::collections::BTreeMap<u32, u32>, x: u32) -> u32 {
@@ -4007,10 +4442,21 @@ impl CondensationBlocks {
         }
       }
       for &jb in &j {
+        // K'_QJ factored (C'_QJ, on the stand-in of j), expanded with the
+        // base of j for the recovery of Q
+        let sj = side(jb, true)?;
+        let st = gis.stand_in(sj.var.name(), &sj.parts);
+        cd.zj.push(gis.factor_bases(jb, &sj.parts));
         for &qa in &q {
           let k = get((qa, true), (jb, false));
           cd.kqj.push(k);
+          // (transposed: S_J x t_q, its columns the separable factors)
           cd.kqjp.push(gis.shaped(Shape::Test {
+            proper: 1,
+            t1: st,
+            t2: qa,
+          }));
+          cd.kqjx.push(gis.shaped(Shape::Test {
             proper: 1,
             t1: qa,
             t2: jb,
@@ -4038,48 +4484,68 @@ impl CondensationBlocks {
       rows.dedup();
       for i in rows {
         let kiq: Vec<u32> = q.iter().map(|&qa| get((i, false), (qa, true))).collect();
+        let si = side(i, false)?;
+        let st_i = gis.stand_in(si.var.name(), &si.parts);
+        // -K_IQ K'_QJ = sum_a Z_I (-C_IQa) (C'_QaJ)^T Z_J^T: separable
+        // pairs of the rank of q_a (the columns of -C_IQa and C'^T_QaJ)
+        let neg: Vec<u32> = kiq
+          .iter()
+          .map(|&x| {
+            if x == NONE {
+              NONE
+            } else {
+              let o = gis.like(x);
+              let m1 = gis.const_tensor(&[-1.0]);
+              gis.add_point_instruction(Instruction::ScalarMult { t: o, a: x, c: m1 });
+              o
+            }
+          })
+          .collect();
         for (b, &jb) in j.iter().enumerate() {
-          let k = gis.cond_k.len() as u32;
-          gis.cond_k.push(CondK {
-            c,
-            jb: b as u32,
-            kiq: kiq.clone(),
-          });
-          let t = gis.shaped(Shape::Test {
-            proper: 1,
-            t1: i,
-            t2: jb,
-          });
-          gis.instructions.push(Instruction::CondenseK { t, k });
-          let e = gis.nb_elems as u32;
-          gis.nb_elems += 1;
-          gis.instructions.push(Instruction::MatAssembly {
-            t,
-            v1: i,
-            v2: jb,
-            e,
-          });
+          let pairs = mats.entry((i, jb)).or_default();
+          for (a, &x) in neg.iter().enumerate() {
+            if x != NONE {
+              pairs
+                .rank1
+                .push([x, gis.conds[c as usize].kqjp[a + nq * b]]);
+            }
+          }
         }
+        // -K_IQ R'_Q = Z_I (-C_IQ R'_Q): the C of a factored vector term
         let k = gis.cond_k.len() as u32;
-        gis.cond_k.push(CondK { c, jb: NONE, kiq });
+        gis.cond_k.push(CondK { c, kiq });
         let t = gis.shaped(Shape::Test {
           proper: 1,
-          t1: i,
+          t1: st_i,
           t2: NONE,
         });
         gis.instructions.push(Instruction::CondenseR { t, k });
-        gis
-          .instructions
-          .push(Instruction::CondVecAssemblyPt { t, v: i });
+        vecs.entry(i).or_default().add(gis, t);
       }
     }
+    for ((i, jb), acc) in mats {
+      let sides = [side(i, false)?.clone(), side(jb, true)?.clone()];
+      gis.factored_assembly(&sides, acc, false);
+    }
+    for (i, acc) in vecs {
+      let sides = [side(i, false)?.clone()];
+      gis.factored_assembly(&sides, acc, true);
+    }
+    Some(())
   }
 }
 
-/// size of the gradient index of a test function of sizes [2, q, N]: 1 if
-/// absent (1D, where GetFEM does not add it)
-fn n3(sizes: &[usize]) -> usize {
-  sizes.get(2).copied().unwrap_or(1)
+/// The trees with the derivatives of transformations written on the test
+/// functions (rewrite::derivatives): Some(None) if there are none, None if
+/// not ported
+fn derivatives(trees: &[Tree], cx: &CompileCtx) -> Option<Option<Vec<Tree>>> {
+  let is_contact = |tr: &str| matches!((cx.trans)(tr), Some(TransKind::Contact));
+  let qdim = |v: &str| cx.defs.var(v).map(|v| v.qdim());
+  match rewrite::derivatives(trees, is_contact, qdim, cx.trans_der) {
+    Some(Some(t)) => Some(Some(t)),
+    Some(None) => None,
+    None => Some(None),
+  }
 }
 
 /// Tests through transformation tr assembled at each point (their target
@@ -4099,19 +4565,31 @@ fn is_im(cx: &CompileCtx, name: &str) -> bool {
 
 /// A vector assembly (order 1), if all is ported.
 pub(crate) fn compile_vector(trees: &[Tree], cx: &CompileCtx) -> Option<InstructionSet> {
+  let cd = derivatives(trees, cx)?;
+  let trees = cd.as_deref().unwrap_or(trees);
   let rw = rewrite::all(trees);
   let trees = rw.as_deref().unwrap_or(trees);
   let mut gis = InstructionSet::default();
   gis.transformations(trees, cx)?;
-  for t in trees {
+  // the test functions replaced by their stand-in: C per term, summed per
+  // test function, then Z C
+  let (group_of, groups) = factor::groups(trees, cx, 1, |_| true);
+  let mut sums: Vec<FactorSum> = groups.iter().map(|_| FactorSum::default()).collect();
+  for (t, g) in trees.iter().zip(&group_of) {
     let r = t.root?;
     let n = &t.n[r];
     if n.test != 1 || n.tensor_proper_size() != 1 {
       return None;
     }
+    if !g.is_empty() {
+      for (g, only) in g {
+        gis.factored_term(t, cx, &groups[*g], only, &mut sums[*g])?;
+      }
+      continue;
+    }
     let a = node(t, r, &mut gis, cx)?;
     if per_point(&n.interp_test1) {
-      let v = gis.var(&interp_key(&n.name_test1, &n.interp_test1));
+      let v = gis.var_key(VarKey::of(&n.name_test1, &n.interp_test1));
       gis
         .instructions
         .push(Instruction::VecAssemblyPt { t: a, v });
@@ -4124,19 +4602,105 @@ pub(crate) fn compile_vector(trees: &[Tree], cx: &CompileCtx) -> Option<Instruct
         .push(Instruction::VecAssemblyPt { t: a, v });
       continue;
     }
-    let v = gis.var(&if n.interp_test1.is_empty() {
-      n.name_test1.clone()
-    } else {
-      interp_key(&n.name_test1, &n.interp_test1)
-    });
+    let v = gis.var_key(VarKey::of(&n.name_test1, &n.interp_test1));
     let e = gis.nb_elems as u32;
     gis.nb_elems += 1;
     gis
       .instructions
       .push(Instruction::VecAssembly { t: a, v, e });
   }
-  gis.fuse();
+  for (g, c) in groups.iter().zip(sums) {
+    gis.factored_assembly(g, c, false);
+  }
+  gis.remove_dead();
   Some(gis)
+}
+
+/// The compile passes over the instructions
+impl InstructionSet {
+  /// the tensors read by instruction i (with the components of CMatrix, the
+  /// blocks of the condensation, the coefficients and bases of the factored
+  /// terms)
+  fn reads(&self, i: &Instruction) -> Vec<u32> {
+    let mut r = i.tensor_args();
+    match *i {
+      Instruction::CMatrix { l, .. } | Instruction::CMatrixTests { l, .. } => {
+        r.extend_from_slice(&self.maps[l as usize]);
+      }
+      Instruction::Condense { c } => {
+        let cd = &self.conds[c as usize];
+        r.extend(cd.kqq.iter().chain(&cd.kqj).filter(|&&x| x != NONE));
+        r.extend(cd.zj.iter().flatten());
+      }
+      Instruction::CondenseR { k, .. } => {
+        let ck = &self.cond_k[k as usize];
+        let cd = &self.conds[ck.c as usize];
+        r.extend(ck.kiq.iter().filter(|&&x| x != NONE));
+        r.extend(&cd.rqp);
+      }
+      Instruction::FactoredVec { f } | Instruction::FactoredMat { f } => {
+        let fm = &self.factored[f as usize];
+        r.extend(
+          [fm.a]
+            .iter()
+            .chain(fm.rank1.iter().flatten())
+            .chain(&fm.elem)
+            .filter(|&&a| a != NONE),
+        );
+        r.extend(fm.z.iter().flatten());
+      }
+      _ => {}
+    }
+    r
+  }
+
+  /// point instructions whose result is not read (by the point or element
+  /// instructions) removed, last first (not with filters: they skip a
+  /// number of instructions)
+  pub(crate) fn remove_dead(&mut self) {
+    if self
+      .instructions
+      .iter()
+      .any(|i| matches!(i, Instruction::Filter { .. }))
+    {
+      return;
+    }
+    let mut nread = vec![0u32; self.shapes.len()];
+    // a read of an alias reads the tensor it shares
+    let base = |s: u32| *self.alias.get(&s).unwrap_or(&s);
+    let all: Vec<Instruction> = self
+      .elt_instructions
+      .iter()
+      .chain(&self.instructions)
+      .copied()
+      .collect();
+    for i in &all {
+      for s in self.reads(i) {
+        if let Some(c) = nread.get_mut(base(s) as usize) {
+          *c += 1;
+        }
+      }
+    }
+    let mut keep = vec![true; self.instructions.len()];
+    for k in (0..self.instructions.len()).rev() {
+      let i = self.instructions[k];
+      let Some(o) = i.out() else { continue };
+      if nread[o as usize] > 0 {
+        continue;
+      }
+      keep[k] = false;
+      for s in self.reads(&i) {
+        if let Some(c) = nread.get_mut(base(s) as usize) {
+          *c -= 1;
+        }
+      }
+    }
+    let mut k = 0;
+    self.instructions.retain(|_| {
+      k += 1;
+      keep[k - 1]
+    });
+  }
 }
 
 #[cfg(test)]

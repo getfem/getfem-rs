@@ -73,8 +73,16 @@ impl Operators {
     self.0.contains_key(name)
   }
 
-  pub fn insert(&mut self, name: &str, op: Arc<dyn NonlinearOperator>) {
+  /// op under name; a name in use (a built-in too): an error (GetFEM
+  /// replaces the operator silently)
+  pub fn insert(&mut self, name: &str, op: Arc<dyn NonlinearOperator>) -> crate::Result<()> {
+    if self.0.contains_key(name) {
+      return Err(crate::Error::InvalidArgument(format!(
+        "nonlinear operator {name}: name already in use"
+      )));
+    }
     self.0.insert(name.to_string(), op);
+    Ok(())
   }
 }
 
@@ -176,6 +184,24 @@ fn frexp_exp(x: f64) -> i32 {
 }
 
 /// singular: det 0, inf/NaN entries (a non-finite residual, not an error)
+/// The cofactor matrix of M (n <= 3, column-major): d det(M) / d M
+fn cofactors(m: &[f64], n: usize, out: &mut [f64]) {
+  match n {
+    1 => out[0] = 1.0,
+    2 => out[..4].copy_from_slice(&[m[3], -m[2], -m[1], m[0]]),
+    _ => {
+      // column j of the cofactors: the cross product of the other two
+      // columns of M (in cyclic order)
+      for j in 0..3 {
+        let (p, q) = (&m[3 * ((j + 1) % 3)..], &m[3 * ((j + 2) % 3)..]);
+        out[3 * j] = p[1] * q[2] - p[2] * q[1];
+        out[3 * j + 1] = p[2] * q[0] - p[0] * q[2];
+        out[3 * j + 2] = p[0] * q[1] - p[1] * q[0];
+      }
+    }
+  }
+}
+
 fn inverse_of(a: &[f64], n: usize) -> (f64, Small) {
   let mut m = Small::from(a);
   let det = lu_inverse(&mut m, n);
@@ -374,7 +400,192 @@ impl Pade {
   }
 }
 
+/// Eigenvalues and eigenvectors (columns of Q) of A of size n <= 3 if
+/// symmetric (to rounding, relative to its largest entry), by the cyclic
+/// Jacobi method on its symmetric part; None otherwise
+fn symmetric_eigen(a: &[f64], n: usize) -> Option<([f64; 9], [f64; 3])> {
+  debug_assert!(n <= 3);
+  let (mut amax, mut dmax) = (0.0f64, 0.0f64);
+  for j in 0..n {
+    for i in 0..n {
+      amax = amax.max(a[i + n * j].abs());
+      dmax = dmax.max((a[i + n * j] - a[j + n * i]).abs());
+    }
+  }
+  if dmax > 4.0 * f64::EPSILON * amax {
+    return None;
+  }
+  let mut s = [0.0; 9];
+  for j in 0..n {
+    for i in 0..n {
+      s[i + n * j] = (a[i + n * j] + a[j + n * i]) / 2.0;
+    }
+  }
+  let mut q = [0.0; 9];
+  match n {
+    1 => jacobi::<1>(&mut s, &mut q),
+    2 => jacobi::<2>(&mut s, &mut q),
+    _ => jacobi::<3>(&mut s, &mut q),
+  }
+  let mut l = [0.0; 3];
+  (0..n).for_each(|i| l[i] = s[i * (n + 1)]);
+  Some((q, l))
+}
+
+/// The cyclic Jacobi method on the symmetric s (N x N, column-major): s
+/// diagonal, q its eigenvectors (N fixed: the loops unrolled)
+fn jacobi<const N: usize>(s: &mut [f64; 9], q: &mut [f64; 9]) {
+  (0..N).for_each(|i| q[i * (N + 1)] = 1.0);
+  let frob2: f64 = s[..N * N].iter().map(|x| x * x).sum();
+  for _ in 0..50 {
+    let mut off = 0.0;
+    for j in 1..N {
+      for p in 0..j {
+        off += s[p + N * j] * s[p + N * j];
+      }
+    }
+    if off <= f64::EPSILON.powi(3) * frob2 {
+      break;
+    }
+    for j in 1..N {
+      for p in 0..j {
+        let apj = s[p + N * j];
+        if apj == 0.0 {
+          continue;
+        }
+        // the rotation in the (p, j) plane zeroing s_pj
+        let th = (s[j + N * j] - s[p + N * p]) / (2.0 * apj);
+        let t = th.signum() / (th.abs() + (th * th + 1.0).sqrt());
+        let c = 1.0 / (t * t + 1.0).sqrt();
+        let sn = t * c;
+        for k in 0..N {
+          let (x, y) = (s[k + N * p], s[k + N * j]);
+          s[k + N * p] = c * x - sn * y;
+          s[k + N * j] = sn * x + c * y;
+        }
+        for k in 0..N {
+          let (x, y) = (s[p + N * k], s[j + N * k]);
+          s[p + N * k] = c * x - sn * y;
+          s[j + N * k] = sn * x + c * y;
+        }
+        s[p + N * j] = 0.0;
+        s[j + N * p] = 0.0;
+        for k in 0..N {
+          let (x, y) = (q[k + N * p], q[k + N * j]);
+          q[k + N * p] = c * x - sn * y;
+          q[k + N * j] = sn * x + c * y;
+        }
+      }
+    }
+  }
+}
+
+/// symmetric_eigen if positive definite (the domain of the spectral log)
+fn positive_eigen(a: &[f64], n: usize) -> Option<([f64; 9], [f64; 3])> {
+  symmetric_eigen(a, n).filter(|(_, l)| l[..n].iter().all(|&x| x > 0.0))
+}
+
+/// exp[a, b] = (exp a - exp b)/(a - b) = exp((a+b)/2) sinh(x)/x, x = (a-b)/2
+/// (no cancellation; exp a for a = b)
+fn exp_divided_difference(a: f64, b: f64) -> f64 {
+  let x = (a - b) / 2.0;
+  let r = if x.abs() < 1e-4 {
+    1.0 + x * x / 6.0
+  } else {
+    x.sinh() / x
+  };
+  ((a + b) / 2.0).exp() * r
+}
+
+/// log[a, b] = (log a - log b)/(a - b) = atanh(x)/(m x), m = (a+b)/2, x =
+/// (a-b)/(a+b), a, b > 0 (no cancellation; 1/a for a = b)
+fn log_divided_difference(a: f64, b: f64) -> f64 {
+  let (m, x) = ((a + b) / 2.0, (a - b) / (a + b));
+  let r = if x.abs() < 1e-4 {
+    1.0 + x * x / 3.0
+  } else {
+    x.atanh() / x
+  };
+  r / m
+}
+
+/// f(A) = Q diag(f(l)) Q^T, exactly symmetric
+fn spectral_value((q, l): &([f64; 9], [f64; 3]), n: usize, f: fn(f64) -> f64, out: &mut [f64]) {
+  let fl: [f64; 3] = std::array::from_fn(|p| if p < n { f(l[p]) } else { 0.0 });
+  for j in 0..n {
+    for i in 0..=j {
+      let v: f64 = (0..n).map(|p| q[i + n * p] * fl[p] * q[j + n * p]).sum();
+      out[i + n * j] = v;
+      out[j + n * i] = v;
+    }
+  }
+}
+
+/// d f(A)_ij / d A_kl at [i + n (j + n (k + n l))] = sum_pq Q_ip Q_kp F_pq
+/// Q_jq Q_lq, F_pq = f[l_p, l_q] (Daleckii-Krein), any direction (not only
+/// d f(A)_ij / d A_kl at [i + n (j + n (k + n l))] = sum_pq Q_ip Q_kp F_pq
+/// Q_jq Q_lq, F_pq = f[l_p, l_q] (Daleckii-Krein), any direction (not only
+/// symmetric ones)
+fn spectral_derivative(
+  sd: &([f64; 9], [f64; 3]),
+  n: usize,
+  dd: fn(f64, f64) -> f64,
+  out: &mut [f64],
+) {
+  match n {
+    1 => spectral_derivative_n::<1>(sd, dd, out),
+    2 => spectral_derivative_n::<2>(sd, dd, out),
+    _ => spectral_derivative_n::<3>(sd, dd, out),
+  }
+}
+
+/// spectral_derivative for n = N (the loops unrolled)
+fn spectral_derivative_n<const N: usize>(
+  (q, l): &([f64; 9], [f64; 3]),
+  dd: fn(f64, f64) -> f64,
+  out: &mut [f64],
+) {
+  let n2 = N * N;
+  let mut f = [0.0; 9];
+  for j in 0..N {
+    for p in 0..=j {
+      f[p + N * j] = dd(l[p], l[j]);
+      f[j + N * p] = f[p + N * j];
+    }
+  }
+  // t[ik + n2 p] = Q_ip Q_kp, u[jl + n2 p] = sum_r F_pr t[jl + n2 r]
+  let mut t = [0.0; 27];
+  for p in 0..N {
+    for k in 0..N {
+      for i in 0..N {
+        t[i + N * k + n2 * p] = q[i + N * p] * q[k + N * p];
+      }
+    }
+  }
+  let mut u = [0.0; 27];
+  for p in 0..N {
+    for jl in 0..n2 {
+      u[jl + n2 * p] = (0..N).map(|r| f[p + N * r] * t[jl + n2 * r]).sum();
+    }
+  }
+  for l in 0..N {
+    for k in 0..N {
+      for j in 0..N {
+        for i in 0..N {
+          let v = (0..N)
+            .map(|p| t[i + N * k + n2 * p] * u[j + N * l + n2 * p])
+            .sum();
+          out[i + N * (j + N * (k + N * l))] = v;
+        }
+      }
+    }
+  }
+}
+
 /// GetFEM's expm (getfem_plasticity.cc): Pade approximant, then squarings
+/// (general path: out of line)
+#[cold]
+#[inline(never)]
 fn expm(a: &[f64], n: usize) -> OpResult<Small> {
   let p = Pade::new(a, n);
   let (mut x, _) = p.exp(n)?;
@@ -384,7 +595,9 @@ fn expm(a: &[f64], n: usize) -> OpResult<Small> {
   Ok(x)
 }
 
-/// dexp(A)[i + N(j + N(k + N l))] = d exp(A)_ij / d A_kl
+/// dexp(A)[i + N(j + N(k + N l))] = d exp(A)_ij / d A_kl (general path)
+#[cold]
+#[inline(never)]
 fn expm_deriv(a: &[f64], n: usize) -> OpResult<Small<81>> {
   let n2 = n * n;
   let p = Pade::new(a, n);
@@ -775,6 +988,8 @@ fn block2x2_reduction(h: &mut [Cplx], q: &mut [Cplx], n: usize, tol: f64) {
 
 /// Principal logarithm by the Schur decomposition A = Q S Q^T, then
 /// logm_utri_inplace on S, complex if S has 2x2 blocks
+#[cold]
+#[inline(never)]
 fn logm(a: &[f64], n: usize) -> OpResult<Small> {
   let (mut s, mut q) = (Small::<9>::from(&a[..n * n]), zeros(n));
   getfem_linalg::dense_qr::schur(&mut s, &mut q, n).map_err(|e| format!("Logm: {e}"))?;
@@ -823,6 +1038,21 @@ fn logm(a: &[f64], n: usize) -> OpResult<Small> {
     }
     Ok(out)
   }
+}
+
+/// d logm(M) as the inverse of the derivative of expm at logm(M), the
+/// identity if not invertible (general path)
+#[cold]
+#[inline(never)]
+fn logm_deriv(t: &[f64], n: usize, out: &mut [f64]) -> OpResult<()> {
+  let mut inv = expm_deriv(&logm(t, n)?, n)?;
+  if lu_inverse(&mut inv, n * n) <= 0.0 {
+    out.fill(0.0);
+    (0..n * n).for_each(|i| out[i * (n * n + 1)] = 1.0);
+  } else {
+    out.copy_from_slice(&inv);
+  }
+  Ok(())
 }
 
 /// (tr M, i2(M) = (tr(M)^2 - tr(M M))/2)
@@ -967,24 +1197,22 @@ impl Builtin {
 
 /// The built-in operators as GetFEM (getfem_generic_assembly_functions_and_
 /// operators.cc, getfem_nonlinear_elasticity.cc, getfem_plasticity.cc).
-impl NonlinearOperator for Builtin {
-  fn result_shape(&self, args: &[&[usize]]) -> Option<Vec<usize>> {
-    self.shape(args)
+impl Builtin {
+  /// The built-in of a name (the names cannot be redefined)
+  pub fn of_name(name: &str) -> Option<Builtin> {
+    BUILTINS.iter().copied().find(|b| b.name() == name)
   }
 
-  fn has_derivative(&self, der: (usize, usize)) -> bool {
-    der.1 == 0 || !self.first_only()
-  }
-
-  fn value(&self, args: &[&[f64]], shapes: &[&[usize]], out: &mut [f64]) -> OpResult<()> {
-    let t = args[0];
-    let n = shapes[0].first().copied().unwrap_or(1);
+  /// The value of a built-in on a vector or a square matrix of size n (the
+  /// second argument b, if any; not the Cauchy-Green tensors): the value
+  /// of the trait, called directly by the compiled assembly (no shapes)
+  pub(crate) fn value_n(self, t: &[f64], b: &[f64], n: usize, out: &mut [f64]) -> OpResult<()> {
     match self {
       Builtin::Norm => out[0] = vect_norm2(t),
       Builtin::NormSqr => out[0] = vect_norm2_sqr(t),
       Builtin::Normalized | Builtin::NormalizedReg => {
         let eps = if let Builtin::NormalizedReg = self {
-          args[1][0]
+          b[0]
         } else {
           1e-25
         };
@@ -993,7 +1221,7 @@ impl NonlinearOperator for Builtin {
       }
       // r u/|u| if |u| > r, else u
       Builtin::BallProjection => {
-        let (r, no) = (args[1][0], vect_norm2(t));
+        let (r, no) = (b[0], vect_norm2(t));
         if no > r {
           scaled(t, r / no, out)
         } else {
@@ -1005,8 +1233,21 @@ impl NonlinearOperator for Builtin {
         out.copy_from_slice(t);
         lu_inverse(out, n);
       }
+      // spectral if symmetric of size <= 3, else the general algorithms
       // (these allocate their iterates)
+      Builtin::Expm
+        if n <= 3
+          && let Some(sd) = symmetric_eigen(t, n) =>
+      {
+        spectral_value(&sd, n, f64::exp, out)
+      }
       Builtin::Expm => out.copy_from_slice(&expm(t, n)?),
+      Builtin::Logm
+        if n <= 3
+          && let Some(sd) = positive_eigen(t, n) =>
+      {
+        spectral_value(&sd, n, f64::ln, out)
+      }
       Builtin::Logm => out.copy_from_slice(&logm(t, n)?),
       Builtin::MatrixI2 => out[0] = tr_i2(t, n).1,
       Builtin::MatrixJ1 | Builtin::MatrixJ2 => {
@@ -1020,8 +1261,23 @@ impl NonlinearOperator for Builtin {
           i2 / det.powf(2.0 / 3.0)
         }
       }
+      // (I+Grad_u)^-T n / |(I+Grad_u)^-T n|
+      Builtin::TransformedUnitVector => {
+        let (ndef, _) = transformed_unit_vector(t, b, n);
+        out.copy_from_slice(&ndef);
+      }
+      Builtin::RightCauchyGreen | Builtin::LeftCauchyGreen | Builtin::GreenLagrangian => {
+        unreachable!("rectangular arguments: cauchy_green")
+      }
+    }
+    Ok(())
+  }
+
+  /// Right, left Cauchy-Green, Green-Lagrangian tensors of an m x n matrix
+  fn cauchy_green(self, t: &[f64], shape: &[usize], out: &mut [f64]) -> OpResult<()> {
+    match self {
       Builtin::RightCauchyGreen | Builtin::GreenLagrangian => {
-        let (m, nn) = (shapes[0][0], shapes[0][1]);
+        let (m, nn) = (shape[0], shape[1]);
         let gl = matches!(self, Builtin::GreenLagrangian);
         out.fill(0.0);
         for j in 0..nn {
@@ -1041,7 +1297,7 @@ impl NonlinearOperator for Builtin {
         }
       }
       Builtin::LeftCauchyGreen => {
-        let (m, nn) = (shapes[0][0], shapes[0][1]);
+        let (m, nn) = (shape[0], shape[1]);
         out.fill(0.0);
         for j in 0..m {
           for i in 0..m {
@@ -1051,13 +1307,32 @@ impl NonlinearOperator for Builtin {
           }
         }
       }
-      // (I+Grad_u)^-T n / |(I+Grad_u)^-T n|
-      Builtin::TransformedUnitVector => {
-        let (ndef, _) = transformed_unit_vector(t, args[1], n);
-        out.copy_from_slice(&ndef);
-      }
+      _ => unreachable!("not a Cauchy-Green tensor"),
     }
     Ok(())
+  }
+}
+
+impl NonlinearOperator for Builtin {
+  fn result_shape(&self, args: &[&[usize]]) -> Option<Vec<usize>> {
+    self.shape(args)
+  }
+
+  fn has_derivative(&self, der: (usize, usize)) -> bool {
+    der.1 == 0 || !self.first_only()
+  }
+
+  fn value(&self, args: &[&[f64]], shapes: &[&[usize]], out: &mut [f64]) -> OpResult<()> {
+    let t = args[0];
+    match self {
+      Builtin::RightCauchyGreen | Builtin::GreenLagrangian | Builtin::LeftCauchyGreen => {
+        self.cauchy_green(t, shapes[0], out)
+      }
+      _ => {
+        let n = shapes[0].first().copied().unwrap_or(1);
+        self.value_n(t, args.get(1).copied().unwrap_or(&[]), n, out)
+      }
+    }
   }
 
   fn derivative(
@@ -1130,6 +1405,8 @@ impl NonlinearOperator for Builtin {
         }
       }
       // det(M) M^-T
+      // the cofactors (no division, also at det = 0), else det M^-T
+      Builtin::Det if n <= 3 => cofactors(t, n, out),
       Builtin::Det => {
         let (det, inv) = inverse_of(t, n);
         out.fill(0.0);
@@ -1155,20 +1432,20 @@ impl NonlinearOperator for Builtin {
           }
         }
       }
-      Builtin::Expm => out.copy_from_slice(&expm_deriv(t, n)?),
-      // inverse of the derivative of expm at logm(M)
-      Builtin::Logm => {
-        let l = logm(t, n)?;
-        let d = expm_deriv(&l, n)?;
-        let mut inv = d;
-        let det = lu_inverse(&mut inv, n * n);
-        if det <= 0.0 {
-          out.fill(0.0);
-          (0..n * n).for_each(|i| out[i * (n * n + 1)] = 1.0);
-        } else {
-          out.copy_from_slice(&inv);
-        }
+      Builtin::Expm
+        if n <= 3
+          && let Some(sd) = symmetric_eigen(t, n) =>
+      {
+        spectral_derivative(&sd, n, exp_divided_difference, out)
       }
+      Builtin::Expm => out.copy_from_slice(&expm_deriv(t, n)?),
+      Builtin::Logm
+        if n <= 3
+          && let Some(sd) = positive_eigen(t, n) =>
+      {
+        spectral_derivative(&sd, n, log_divided_difference, out)
+      }
+      Builtin::Logm => logm_deriv(t, n, out)?,
       // Trace(M) I - M^T
       Builtin::MatrixI2 => {
         let tr = trace_f(t, n);
@@ -1463,5 +1740,117 @@ impl NonlinearOperator for Builtin {
       _ => unreachable!(),
     }
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Q diag(l) Q^T, Q a product of plane rotations by the angles a
+  fn sym(l: &[f64], a: [f64; 3]) -> Vec<f64> {
+    let n = l.len();
+    let mut q = vec![0.0; n * n];
+    (0..n).for_each(|i| q[i * (n + 1)] = 1.0);
+    let planes: &[(usize, usize)] = if n == 2 {
+      &[(0, 1)]
+    } else {
+      &[(0, 1), (1, 2), (0, 2)]
+    };
+    for (&(p, r), t) in planes.iter().zip(a) {
+      let (c, s) = (t.cos(), t.sin());
+      for k in 0..n {
+        let (x, y) = (q[k + n * p], q[k + n * r]);
+        q[k + n * p] = c * x - s * y;
+        q[k + n * r] = s * x + c * y;
+      }
+    }
+    let mut m = vec![0.0; n * n];
+    for j in 0..n {
+      for i in 0..n {
+        m[i + n * j] = (0..n).map(|p| q[i + n * p] * l[p] * q[j + n * p]).sum();
+      }
+    }
+    m
+  }
+
+  fn rel(a: &[f64], b: &[f64]) -> f64 {
+    let d: f64 = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum();
+    // relative to max(|b|, 1): Logm(I) = 0
+    (d / b.iter().map(|y| y * y).sum::<f64>().max(1.0)).sqrt()
+  }
+
+  /// spectral values and derivatives (all directions) equal to the general
+  /// algorithms, also at repeated eigenvalues
+  #[test]
+  fn spectral_against_general() {
+    let a = [0.3, -0.7, 1.1];
+    let spectra: &[&[f64]] = &[
+      &[0.5, 2.0],
+      &[1.3, 1.3],
+      &[1.0, 1.0, 1.0],
+      &[0.8, 1.0, 1.0 + 1e-9],
+      &[0.2, 1.5, 3.0],
+      &[0.4, 0.4, 2.5],
+    ];
+    for l in spectra {
+      let n = l.len();
+      let m = sym(l, a);
+      let sd = symmetric_eigen(&m, n).unwrap();
+      let mut v = vec![0.0; n * n];
+      let mut d = vec![0.0; n.pow(4)];
+      // Expm
+      spectral_value(&sd, n, f64::exp, &mut v);
+      assert!(rel(&v, &expm(&m, n).unwrap()) < 1e-14, "Expm {l:?}");
+      spectral_derivative(&sd, n, exp_divided_difference, &mut d);
+      assert!(rel(&d, &expm_deriv(&m, n).unwrap()) < 1e-13, "dExpm {l:?}");
+      // Logm, its derivative the inverse of dExpm at Logm
+      spectral_value(&sd, n, f64::ln, &mut v);
+      let lg = logm(&m, n).unwrap();
+      assert!(rel(&v, &lg) < 1e-13, "Logm {l:?}");
+      let mut inv = expm_deriv(&lg, n).unwrap();
+      lu_inverse(&mut inv, n * n);
+      spectral_derivative(&sd, n, log_divided_difference, &mut d);
+      assert!(rel(&d, &inv) < 1e-12, "dLogm {l:?}: {:e}", rel(&d, &inv));
+    }
+    // not symmetric
+    let mut m = sym(&[1.0, 2.0, 3.0], a);
+    m[1] += 1e-6;
+    assert!(symmetric_eigen(&m, 3).is_none());
+  }
+
+  /// d det / d M: the cofactors equal det M^-T, and the derivative (by
+  /// central differences) at a singular M
+  #[test]
+  fn det_cofactors() {
+    for n in 1..=3 {
+      let n2 = n * n;
+      let mut m: Vec<f64> = (0..n2).map(|i| (0.7 * (i as f64 + 1.0)).sin()).collect();
+      (0..n).for_each(|i| m[i * (n + 1)] += 1.5);
+      let mut c = vec![0.0; n2];
+      cofactors(&m, n, &mut c);
+      let (det, inv) = inverse_of(&m, n);
+      for j in 0..n {
+        for a in 0..n {
+          assert!((c[a + n * j] - det * inv[j + n * a]).abs() < 1e-14, "{n}");
+        }
+      }
+      // singular (rank n - 1): the last column = the first
+      if n > 1 {
+        for i in 0..n {
+          m[i + n * (n - 1)] = m[i];
+        }
+        cofactors(&m, n, &mut c);
+        let h = 1e-6;
+        for k in 0..n2 {
+          let (mut p, mut q) = (m.clone(), m.clone());
+          p[k] += h;
+          q[k] -= h;
+          let fd = (lu_det(&p, n) - lu_det(&q, n)) / (2.0 * h);
+          assert!((c[k] - fd).abs() < 1e-8, "{n} {k}: {} vs {fd}", c[k]);
+        }
+        assert!(c.iter().any(|x| x.abs() > 0.1), "{n}: not zero");
+      }
+    }
   }
 }

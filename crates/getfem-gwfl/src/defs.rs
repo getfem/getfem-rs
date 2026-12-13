@@ -151,7 +151,7 @@ fn register(out: &mut Fns, name: &str, nargs: usize, body: &str, depth: usize) {
 }
 
 /// Insert the functions of `out` (a function and its derivatives); a name
-/// in use: an error.
+/// in use, a recursive definition: an error.
 fn publish(name: &str, out: Fns) -> crate::Result<()> {
   let mut fns = FUNCTIONS.write().unwrap_or_else(|e| e.into_inner());
   if out.keys().any(|k| fns.contains_key(k)) {
@@ -159,8 +159,53 @@ fn publish(name: &str, out: Fns) -> crate::Result<()> {
       "{name}: name already in use"
     )));
   }
+  if let Some(r) = recursive(&fns, &out) {
+    return Err(crate::Error::InvalidArgument(format!(
+      "{name}: recursive definition ({r} reaches itself)"
+    )));
+  }
   fns.extend(out);
   Ok(())
+}
+
+/// the names in a GWFL expression (its name tokens)
+fn names_in(body: &str) -> Vec<String> {
+  let (s, mut pos, mut out) = (body.as_bytes(), 0, vec![]);
+  loop {
+    let (tok, start, len) = crate::lexer::next_token(s, &mut pos);
+    match tok {
+      crate::lexer::Tok::End => break,
+      crate::lexer::Tok::Name => out.push(body[start..start + len].to_string()),
+      _ => {}
+    }
+  }
+  out
+}
+
+/// A function of `out` whose body reaches its own name again, through the
+/// bodies of the functions of fns and out (explicit stack)
+fn recursive(fns: &Fns, out: &Fns) -> Option<String> {
+  let body = |n: &str| {
+    out
+      .get(n)
+      .or_else(|| fns.get(n))
+      .and_then(|f| f.body.clone())
+  };
+  out.keys().find_map(|start| {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack = body(start).map_or_else(Vec::new, |b| names_in(&b));
+    while let Some(n) = stack.pop() {
+      if n == *start {
+        return Some(n);
+      }
+      if seen.insert(n.clone())
+        && let Some(b) = body(&n)
+      {
+        stack.extend(names_in(&b));
+      }
+    }
+    None
+  })
 }
 
 fn check_name(name: &str, nargs: usize) -> crate::Result<()> {

@@ -99,6 +99,41 @@ fn xfem_plus_minus_in_one_integrand() {
         a[i] - b[i]
       );
     }
+    // matrices: the jump of both test functions in one integrand (both
+    // sides on one test function: the full tensors) against its four
+    // one-sided terms (factored)
+    let mut mat_of = |e: &str| {
+      let k = {
+        ws.clear_expressions();
+        ws.add_expression(e, &mim, None).unwrap();
+        ws.assembly(2, false).unwrap();
+        ws.assembled_matrix()
+      }
+      .to_csr();
+      let mut d = vec![0.0; k.nrows * k.ncols];
+      for r in 0..k.nrows {
+        for (j, v) in k.row(r) {
+          d[r * k.ncols + j] = v;
+        }
+      }
+      d
+    };
+    let jump = |t: &str| format!("(Xfem_plus({t})-Xfem_minus({t}))");
+    let j = mat_of(&format!("(1+p)*{}.{}", jump("Test_u"), jump("Test2_u")));
+    let pp = mat_of("(1+p)*Xfem_plus(Test_u).Xfem_plus(Test2_u)");
+    let pm = mat_of("(1+p)*Xfem_plus(Test_u).Xfem_minus(Test2_u)");
+    let mp = mat_of("(1+p)*Xfem_minus(Test_u).Xfem_plus(Test2_u)");
+    let mm = mat_of("(1+p)*Xfem_minus(Test_u).Xfem_minus(Test2_u)");
+    let sc = j.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    assert!(sc > 1e-3);
+    for i in 0..j.len() {
+      let s = pp[i] - pm[i] - mp[i] + mm[i];
+      assert!(
+        (j[i] - s).abs() <= 1e-12 * sc,
+        "p {p}, {i}: {} vs {s}",
+        j[i]
+      );
+    }
   }
 }
 

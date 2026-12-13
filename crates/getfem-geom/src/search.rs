@@ -319,13 +319,16 @@ impl RTree {
     keep: impl Fn(&[f64], &[f64], f64) -> bool,
   ) -> Vec<usize> {
     let (root, e) = self.tree();
-    let mut out: Vec<usize> = vec![];
-    let mut stack = vec![root];
+    // the ids directly (one vector); the stack with room for a few levels
+    // (no regrowth on small queries)
+    let mut ids: Vec<usize> = Vec::with_capacity(8);
+    let mut stack = Vec::with_capacity(32);
+    stack.push(root);
     while let Some(n) = stack.pop() {
       match n {
-        RNode::Leaf(ix) => out.extend(ix.iter().filter(|&&i| {
+        RNode::Leaf(ix) => ids.extend(ix.iter().filter_map(|&i| {
           let (l, h) = self.bx(i);
-          keep(l, h, *e)
+          keep(l, h, *e).then(|| self.ids[i])
         })),
         RNode::Inner { lo, hi, kids } => {
           if visit(lo, hi, *e) {
@@ -334,7 +337,6 @@ impl RTree {
         }
       }
     }
-    let mut ids: Vec<usize> = out.into_iter().map(|i| self.ids[i]).collect();
     ids.sort_unstable();
     ids
   }

@@ -268,6 +268,21 @@ pub trait Fem: Send + Sync + fmt::Debug {
   fn base_value(&self, xref: &[f64]) -> Result<Tensor<f64>>;
   fn grad_base_value(&self, xref: &[f64]) -> Result<Tensor<f64>>;
   fn hess_base_value(&self, xref: &[f64]) -> Result<Tensor<f64>>;
+  /// base_value into out (its data; GetFEM base_value(x, t)): reused, no
+  /// allocation where implemented
+  fn base_value_into(&self, xref: &[f64], out: &mut Vec<f64>) -> Result<()> {
+    let t = self.base_value(xref)?;
+    out.clear();
+    out.extend_from_slice(t.data());
+    Ok(())
+  }
+  /// grad_base_value into out (its data)
+  fn grad_base_value_into(&self, xref: &[f64], out: &mut Vec<f64>) -> Result<()> {
+    let t = self.grad_base_value(xref)?;
+    out.clear();
+    out.extend_from_slice(t.data());
+    Ok(())
+  }
   /// The element matrix M_T (nb_dof x nb_base) of a real element with
   /// nodes g (N x nb_points of pgt): phi_i = sum_j M_ij phi_ref_j after the
   /// reference-to-real mapping. None if tau-equivalent.
@@ -560,23 +575,33 @@ impl Fem for PolyFem {
     self.degree
   }
   fn base_value(&self, xref: &[f64]) -> Result<Tensor<f64>> {
-    self.check(xref)?;
-    Tensor::from_data(
-      &[self.base.len() / self.target, self.target],
-      self.base.iter().map(|b| b.eval(xref)).collect(),
-    )
-    .map_err(Into::into)
+    let mut v = vec![];
+    self.base_value_into(xref, &mut v)?;
+    Tensor::from_data(&[self.base.len() / self.target, self.target], v).map_err(Into::into)
   }
   fn grad_base_value(&self, xref: &[f64]) -> Result<Tensor<f64>> {
+    let mut v = vec![];
+    self.grad_base_value_into(xref, &mut v)?;
+    let (r, n) = (self.base.len(), self.cvr.dim());
+    Tensor::from_data(&[r / self.target, self.target, n], v).map_err(Into::into)
+  }
+  fn base_value_into(&self, xref: &[f64], out: &mut Vec<f64>) -> Result<()> {
+    self.check(xref)?;
+    out.clear();
+    out.extend(self.base.iter().map(|b| b.eval(xref)));
+    Ok(())
+  }
+  fn grad_base_value_into(&self, xref: &[f64], out: &mut Vec<f64>) -> Result<()> {
     self.check(xref)?;
     let (r, n) = (self.base.len(), self.cvr.dim());
-    let mut t = Tensor::zeros(&[r / self.target, self.target, n]);
+    out.clear();
+    out.resize(r * n, 0.0);
     for j in 0..n {
       for i in 0..r {
-        t.data_mut()[i + r * j] = self.grad[i][j].eval(xref);
+        out[i + r * j] = self.grad[i][j].eval(xref);
       }
     }
-    Ok(t)
+    Ok(())
   }
   fn hess_base_value(&self, xref: &[f64]) -> Result<Tensor<f64>> {
     self.check(xref)?;
@@ -1162,8 +1187,73 @@ pub fn real_base_values(
   real_base_values_at(pf, &FemCtx::new(pgt, g, xref, &pg), der)
 }
 
+/// standard elements (scalar, equivalent, defined on the reference
+/// element) for values or gradients: real_base_values_into without
+/// allocation
+fn standard(pf: &PFem, der: usize) -> bool {
+  der <= 1
+    && !pf.real_element_defined()
+    && pf.target_dim() == 1
+    && pf.is_equivalent()
+    && matches!(pf.vectorial(), Vectorial::None)
+}
+
+/// real_base_values_at into out (its vectors reused; work: the reference
+/// gradients): no allocation for the standard elements (scalar,
+/// equivalent: the values, the gradients B g), real_base_values_at for the
+/// others
+pub fn real_base_values_into(
+  pf: &PFem,
+  fc: &FemCtx,
+  der: usize,
+  out: &mut RealValues,
+  work: &mut Vec<f64>,
+) -> Result<()> {
+  if !standard(pf, der) {
+    *out = real_base_values_at(pf, fc, der)?;
+    return Ok(());
+  }
+  let pfp = fc
+    .pim
+    .map(|(pim, ip)| Ok::<_, crate::Error>((crate::precomp::fem_precomp(pf, pim)?, ip)))
+    .transpose()?;
+  let (val, grad, hess) = out;
+  hess.clear();
+  match &pfp {
+    Some((t, ip)) => {
+      val.clear();
+      val.extend_from_slice(t.val[*ip].data());
+    }
+    None => pf.base_value_into(fc.xref, val)?,
+  }
+  grad.clear();
+  if der == 0 {
+    return Ok(());
+  }
+  let gr: &[f64] = match &pfp {
+    Some((tb, ip)) => tb.grad[*ip].data(),
+    None => {
+      pf.grad_base_value_into(fc.xref, work)?;
+      work
+    }
+  };
+  let (n, p, nb) = (fc.g.nrows(), fc.pgt.dim(), pf.nb_base());
+  grad.resize(nb * n, 0.0);
+  for r in 0..n {
+    for (i, gi) in grad[nb * r..nb * (r + 1)].iter_mut().enumerate() {
+      *gi = (0..p).map(|j| fc.b[r + n * j] * gr[i + nb * j]).sum();
+    }
+  }
+  Ok(())
+}
+
 /// real_base_values at the point of an element context.
 pub fn real_base_values_at(pf: &PFem, fc: &FemCtx, der: usize) -> Result<RealValues> {
+  if standard(pf, der) {
+    let mut out = (vec![], vec![], vec![]);
+    real_base_values_into(pf, fc, der, &mut out, &mut vec![])?;
+    return Ok(out);
+  }
   if pf.real_element_defined() {
     return pf.real_values(fc, der);
   }
@@ -1182,31 +1272,6 @@ pub fn real_base_values_at(pf: &PFem, fc: &FemCtx, der: usize) -> Result<RealVal
     }
   };
   let (nb, t) = (pf.nb_base(), pf.target_dim());
-  // standard elements (scalar, equivalent): the
-  // values, the gradients B g
-  if der <= 1 && t == 1 && pf.is_equivalent() && matches!(pf.vectorial(), Vectorial::None) {
-    let val = v.data().to_vec();
-    if der == 0 {
-      return Ok((val, vec![], vec![]));
-    }
-    let gr_own;
-    let gr = match &pfp {
-      Some((tb, ip)) => &tb.grad[*ip],
-      None => {
-        gr_own = pf.grad_base_value(xref)?;
-        &gr_own
-      }
-    };
-    let mut grad = vec![0.0; nb * n];
-    for r in 0..n {
-      for (i, gi) in grad[nb * r..nb * (r + 1)].iter_mut().enumerate() {
-        *gi = (0..p)
-          .map(|j| fc.b[r + n * j] * gr.data()[i + nb * j])
-          .sum();
-      }
-    }
-    return Ok((val, grad, vec![]));
-  }
   // component map: identity, K or B (N x P)
   let (tt, cmap): (usize, Option<&[f64]>) = match pf.vectorial() {
     Vectorial::None => (t, None),

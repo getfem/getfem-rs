@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use getfem_fem::fem::{FemCtx, PFem, Vectorial, real_base_values};
+use getfem_fem::fem::{FemCtx, PFem, Vectorial, real_base_values_into};
 use getfem_fem::im_data::{ImData, ImdPoints};
 use getfem_fem::integration::PIntegration;
 use getfem_fem::mesh_fem::{MeshFem, MfDofs, Reduction};
@@ -20,6 +20,7 @@ use getfem_linalg::{ColMatrix, RsVector, add_to_rsvector};
 use crate::contact::{Contact, ContactBoundary, ContactKind, Disp, InitializedContact};
 use crate::defs::{Defs, Support};
 use crate::elementary::{ElemFem, ElementaryTransformation, P0Projection, Rotated2DRt0Projection};
+use crate::ga::VarKey;
 use crate::semantic::{Ctx, Der, Src, Ty, analyse, analyse_str};
 use crate::transform::{InitializedTransformation, InterpolateTransformation};
 use crate::{Error, Result};
@@ -78,6 +79,7 @@ pub struct Workspace {
   /// analyses an expression once, when it is added)
   structure: u64,
   trees_cache: TreesCache,
+  boxes_cache: BoxesCache,
   /// the expressions added: expression, mim, region
   exprs: Vec<(String, MeshIm, Region)>,
   assembled: Assembled,
@@ -125,6 +127,25 @@ impl Clone for TreesCache {
   }
 }
 
+/// The boxes of the target meshes of the transformations (an R-tree), per
+/// transformation with the geometry version of its target mesh: kept while
+/// the mesh is unchanged (GetFEM: rebuilt when the target mesh changes)
+#[derive(Default)]
+struct BoxesCache(std::sync::Mutex<BTreeMap<String, (u64, Arc<crate::transform::Boxes>)>>);
+
+/// a copy starts empty
+impl Clone for BoxesCache {
+  fn clone(&self) -> Self {
+    BoxesCache::default()
+  }
+}
+
+impl std::fmt::Debug for BoxesCache {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("BoxesCache")
+  }
+}
+
 impl Default for Workspace {
   fn default() -> Self {
     let transformations = [(
@@ -142,6 +163,7 @@ impl Default for Workspace {
       numbering: 0,
       structure: 0,
       trees_cache: Default::default(),
+      boxes_cache: Default::default(),
       exprs: vec![],
       assembled: Assembled::default(),
     }
@@ -1795,12 +1817,6 @@ impl Workspace {
       Some(st) if matches!(st.space, Space::Fixed) => Some(st.value.clone()),
       _ => None,
     };
-    let vectorized = |v: &str| {
-      asm_args
-        .var_mfs
-        .get(v)
-        .is_some_and(|w| w.numbering.is_uniformly_vectorized())
-    };
     let trans = |name: &str| -> Option<crate::ga::TransKind> {
       use crate::ga::TransKind;
       if matches!(
@@ -1848,10 +1864,10 @@ impl Workspace {
       defs: &self.defs,
       fixed: &fixed,
       inputs: &[],
-      vectorized: &vectorized,
       trans: &trans,
       trans_der: &trans_der,
       internal: &|v: &str| cond.is_some() && self.is_internal_variable(v),
+      stand_ins: [None, None],
     };
     let gis = match order {
       0 => crate::ga::compile_scalar(&trees, &cx),
@@ -1894,7 +1910,7 @@ impl Workspace {
     let mut ext = vec![];
     let mut n_ext = self.nb_dof;
     for key in &gis.vars {
-      let name = key.split_once('\u{1}').map_or(key.as_str(), |(v, _)| v);
+      let name = key.name();
       let (Some(mf_dofs), Some(st)) = (asm_args.var_mfs.get(name), self.variables.get(name)) else {
         continue;
       };
@@ -2048,6 +2064,30 @@ struct GaVar<'a> {
   name: &'a str,
 }
 
+impl<'a> GaVar<'a> {
+  /// the stand-in of a test function (factored terms): n test functions,
+  /// no value, never assembled itself
+  fn stand_in(name: &'a str, n: usize) -> Self {
+    GaVar {
+      kind: GaKind::Fixed(n),
+      value: std::borrow::Cow::Borrowed(&[]),
+      off: 0,
+      toff: None,
+      pf: None,
+      pc: None,
+      hr: vec![],
+      mt: None,
+      real: None,
+      real_xfem: [None, None],
+      equiv: true,
+      std: true,
+      tg: GaTarget::default(),
+      nbmax: 0,
+      name,
+    }
+  }
+}
+
 enum GaKind<'a> {
   Fem(&'a MfDofs),
   /// fixed size variable of this size
@@ -2063,6 +2103,10 @@ struct GaTr<'a> {
   name: &'a str,
   rt: &'a InitializedTransformation,
   tgt: Option<TPoint>,
+  /// the last target point, its vectors reused by the next; the work of
+  /// the location
+  spare: Option<TPoint>,
+  lw: crate::transform::LocateWork,
   status: usize,
   /// contact: the hit at the point
   hit: Option<crate::contact::Hit>,
@@ -2075,7 +2119,9 @@ struct GaTr<'a> {
 #[derive(Default)]
 struct GaTarget {
   stamp: u64,
-  f: Option<PtField>,
+  /// f valid for stamp (its vectors reused from point to point)
+  valid: bool,
+  f: PtField,
 }
 
 /// The instructions' view of the workspace at an element and point.
@@ -2195,14 +2241,67 @@ impl GaEnv<'_> {
         out.extend((0..ts).map(|c| k.map(|k| var.off + k * ts + c)));
       }
       GaKind::Interp(_, tr) => {
-        if var.tg.stamp == self.trs[tr].stamp
-          && let Some(f) = &var.tg.f
-        {
-          out.extend_from_slice(&f.dofs);
+        if var.tg.stamp == self.trs[tr].stamp && var.tg.valid {
+          out.extend_from_slice(&var.tg.f.dofs);
         }
         out.resize(var.nbmax, None);
       }
     }
+  }
+}
+
+impl GaEnv<'_> {
+  /// the element of interpolated variable v at the target point of its
+  /// transformation (base values, DOFs, coefficients: computed once per
+  /// target point); false without a target point
+  fn interp_target(&mut self, v: usize) -> Result<bool> {
+    let GaKind::Interp(mf_dofs, tr) = self.vars[v].kind else {
+      return Ok(false);
+    };
+    let t = &self.trs[tr];
+    let Some(tp) = &t.tgt else {
+      return Ok(false);
+    };
+    let var = &mut self.vars[v];
+    let num = &mf_dofs.numbering;
+    if var.tg.stamp != t.stamp {
+      var.tg.stamp = t.stamp;
+      var.tg.valid = false;
+      let name = var.name;
+      if num.linked_mesh().geometry_version() != tp.mesh.geometry_version() {
+        // a contact target on the boundary of another variable
+        if t.hit.is_some() {
+          return Ok(false);
+        }
+        return Err(Error::InvalidArgument(format!(
+          "Interpolate({name}, {0}): {name} is not on the target mesh of {0}",
+          t.name
+        )));
+      }
+      let pf = num.fem_of_element(tp.cv).ok_or_else(|| {
+        Error::InvalidArgument(format!("{name} has no finite element on element {}", tp.cv))
+      })?;
+      let gt = tp.mesh.trans_of_convex(tp.cv);
+      // the geometry of the target point, computed when located
+      let fc = FemCtx::new(gt, &tp.g, &tp.xref, &tp.geo);
+      let der = if self.needs_hess { 2 } else { 1 };
+      let f = &mut var.tg.f;
+      real_base_values_into(pf, &fc, der, &mut f.base, &mut f.work)?;
+      let ind = num.ind_basic_dof_of_element(tp.cv);
+      f.coef.clear();
+      f.coef.extend(ind.iter().map(|&d| var.value[d]));
+      // a reduced space: its temporary interval
+      f.dofs.clear();
+      f.dofs
+        .extend(ind.iter().map(|&d| match mf_dofs.reduction() {
+          Some(_) => var.toff.map(|t| t + d),
+          None => Some(var.off + d),
+        }));
+      f.dofs.resize(var.nbmax, None);
+      f.nd = pf.nb_dof();
+      var.tg.valid = true;
+    }
+    Ok(self.vars[v].tg.valid)
   }
 }
 
@@ -2461,7 +2560,9 @@ impl crate::ga::Ext for GaEnv<'_> {
     let n = m.dim();
     let t = &mut self.trs[tr];
     t.stamp += 1;
-    t.tgt = None;
+    if let Some(tp) = t.tgt.take() {
+      t.spare = Some(tp);
+    }
     t.hit = None;
     match t.rt {
       InitializedTransformation::Expression {
@@ -2473,16 +2574,32 @@ impl crate::ga::Ext for GaEnv<'_> {
         if *source_geometry != m.geometry_version() {
           return Err(crate::transform::wrong_mesh(t.name));
         }
-        if let Some((cv, xref)) = boxes.locate(target, &y[..target.dim()])? {
+        if let Some(cv) = boxes.locate(target, &y[..target.dim()], &mut t.lw)? {
           let gt = target.trans_of_convex(cv);
-          let geo = gt.at(&target.points_of_convex(cv), &xref)?;
-          t.tgt = Some(TPoint {
-            mesh: target.clone(),
-            cv,
-            xref,
-            geo,
-            normal: None,
-          });
+          // the vectors of the last target point reused
+          let mut tp = match t.spare.take() {
+            Some(tp) => tp,
+            None => TPoint {
+              mesh: target.clone(),
+              cv,
+              xref: vec![],
+              g: getfem_linalg::tensor::Tensor::zeros(&[0, 0]),
+              geo: PointGeom {
+                x: vec![],
+                k: getfem_linalg::tensor::Tensor::zeros(&[0, 0]),
+                b: getfem_linalg::tensor::Tensor::zeros(&[0, 0]),
+                j: 0.0,
+              },
+              normal: None,
+            },
+          };
+          tp.mesh.clone_from(target);
+          tp.cv = cv;
+          tp.xref.clone_from(&t.lw.inv.xref);
+          std::mem::swap(&mut tp.g, &mut t.lw.g);
+          gt.at_into(&tp.g, &tp.xref, &mut tp.geo)?;
+          tp.normal = None;
+          t.tgt = Some(tp);
         }
       }
       InitializedTransformation::Neighbor => {
@@ -2508,6 +2625,7 @@ impl crate::ga::Ext for GaEnv<'_> {
             mesh: m.clone(),
             cv: cv2,
             xref: inv.xref,
+            g: g2,
             geo,
             normal: Some(un),
           });
@@ -2524,7 +2642,8 @@ impl crate::ga::Ext for GaEnv<'_> {
           let ib = c.bounds.iter().position(|b| b.disp == h.disp_y).unwrap();
           let mesh = c.bounds[ib].mesh.clone();
           let gt = mesh.trans_of_convex(*cv);
-          let geo = gt.at(&mesh.points_of_convex(*cv), xref)?;
+          let g = mesh.points_of_convex(*cv);
+          let geo = gt.at(&g, xref)?;
           let un = match f2 {
             Some(f2) => unit_normal(&geo, &gt.normals()[*f2]),
             None => {
@@ -2537,6 +2656,7 @@ impl crate::ga::Ext for GaEnv<'_> {
             mesh,
             cv: *cv,
             xref: xref.clone(),
+            g,
             geo,
             normal: Some(un),
           });
@@ -2563,33 +2683,29 @@ impl crate::ga::Ext for GaEnv<'_> {
     Ok(())
   }
 
-  fn trans_der(&mut self, tr: usize, v: usize, out: &mut [f64]) -> Result<()> {
+  fn trans_der(&mut self, tr: usize, v: usize, part: usize, out: &mut [f64]) -> Result<()> {
     out.fill(0.0);
     let t = &self.trs[tr];
-    let Some(h) = &t.hit else {
-      return Ok(());
-    };
     let var = &self.vars[v];
-    let (src, source) = match var.kind {
-      GaKind::Fem(_) if var.name == h.disp_x => (&h.der_x, true),
-      GaKind::Interp(_, t2) if t2 == tr && var.name == h.disp_y => (&h.der_y, false),
-      _ => return Ok(()),
-    };
-    if src.is_empty() {
-      return Ok(());
+    let src = t.hit.as_ref().and_then(|h| match var.kind {
+      GaKind::Fem(_) if var.name == h.disp_x => Some(&h.der_x[part]),
+      GaKind::Interp(_, t2) if t2 == tr && var.name == h.disp_y && part == 0 => Some(&h.der_y),
+      _ => None,
+    });
+    match src.filter(|s| !s.is_empty()) {
+      Some(s) if s.len() != out.len() => Err(Error::Internal(format!(
+        "derivative of {} w.r.t. {}: {} coefficients for {}",
+        t.name,
+        var.name,
+        s.len(),
+        out.len()
+      ))),
+      Some(s) => {
+        out.copy_from_slice(s);
+        Ok(())
+      }
+      None => Ok(()),
     }
-    let n = self.geo.n;
-    let (nt, tt) = (src.len() / n, out.len() / n);
-    if nt > tt || (source && nt != tt) {
-      return Err(Error::Internal(format!(
-        "derivative of {} w.r.t. {}: {nt} test functions for {tt}",
-        t.name, var.name
-      )));
-    }
-    for j in 0..n {
-      out[tt * j..tt * j + nt].copy_from_slice(&src[nt * j..nt * (j + 1)]);
-    }
-    Ok(())
   }
 
   fn trans_status(&self, tr: usize) -> usize {
@@ -2640,74 +2756,48 @@ impl crate::ga::Ext for GaEnv<'_> {
     Ok(())
   }
 
+  fn interp_base(&mut self, v: usize, der: u8, out: &mut [f64]) -> Result<()> {
+    out.fill(0.0);
+    if !self.interp_target(v)? {
+      return Ok(());
+    }
+    let f = &self.vars[v].tg.f;
+    let tab = match der {
+      0 => &f.base.0,
+      1 => &f.base.1,
+      _ => &f.base.2,
+    };
+    // Z[i + nb (a + td r)] from the target's tab[i + nd (a + td r)] (nd <=
+    // nb: padded)
+    let nd = f.nd;
+    let ncol = tab.len() / nd;
+    let nb = out.len() / ncol;
+    for (o, t) in out.chunks_exact_mut(nb).zip(tab.chunks_exact(nd)) {
+      o[..nd].copy_from_slice(t);
+    }
+    Ok(())
+  }
+
   fn interp_field(&mut self, v: usize, der: u8, test: bool, out: &mut [f64]) -> Result<()> {
     out.fill(0.0);
-    let GaKind::Interp(mf_dofs, tr) = self.vars[v].kind else {
+    if !self.interp_target(v)? {
       return Ok(());
-    };
-    let t = &self.trs[tr];
-    let Some(tp) = &t.tgt else {
-      return Ok(());
-    };
-    let var = &mut self.vars[v];
-    let num = &mf_dofs.numbering;
-    if var.tg.stamp != t.stamp {
-      var.tg.stamp = t.stamp;
-      var.tg.f = None;
-      let name = var.name;
-      if num.linked_mesh().geometry_version() != tp.mesh.geometry_version() {
-        // a contact target on the boundary of another variable
-        if t.hit.is_some() {
-          return Ok(());
-        }
-        return Err(Error::InvalidArgument(format!(
-          "Interpolate({name}, {0}): {name} is not on the target mesh of {0}",
-          t.name
-        )));
-      }
-      let pf = num.fem_of_element(tp.cv).ok_or_else(|| {
-        Error::InvalidArgument(format!("{name} has no finite element on element {}", tp.cv))
-      })?;
-      let gt = tp.mesh.trans_of_convex(tp.cv);
-      let (val, grad, hess) = real_base_values(
-        pf,
-        gt,
-        &tp.mesh.points_of_convex(tp.cv),
-        &tp.xref,
-        if self.needs_hess { 2 } else { 1 },
-      )?;
-      let ind = num.ind_basic_dof_of_element(tp.cv);
-      let coef = ind.iter().map(|&d| var.value[d]).collect();
-      // a reduced space: its temporary interval
-      let mut dofs: Vec<Option<usize>> = ind
-        .iter()
-        .map(|&d| match mf_dofs.reduction() {
-          Some(_) => var.toff.map(|t| t + d),
-          None => Some(var.off + d),
-        })
-        .collect();
-      dofs.resize(var.nbmax, None);
-      var.tg.f = Some(PtField {
-        nd: pf.nb_dof(),
-        dofs,
-        coef,
-        val,
-        grad,
-        hess,
-      });
     }
-    let Some(f) = var.tg.f.as_ref() else {
-      return Ok(());
+    let GaKind::Interp(mf_dofs, tr) = self.vars[v].kind else {
+      unreachable!("an interpolated variable")
     };
+    let tp = self.trs[tr].tgt.as_ref().unwrap();
+    let num = &mf_dofs.numbering;
+    let f = &self.vars[v].tg.f;
     let n = self.geo.n;
     let pf = num.fem_of_element(tp.cv).unwrap();
     let ft = pf.target_dim();
     let fq = num.qdim() / ft;
     let comps = fq * ft;
     let (tab, nc) = match der {
-      0 => (&f.val, 1),
-      1 | 3 => (&f.grad, n),
-      _ => (&f.hess, n * n),
+      0 => (&f.base.0, 1),
+      1 | 3 => (&f.base.1, n),
+      _ => (&f.base.2, n * n),
     };
     let ts = if der == 3 {
       out.len()
@@ -3058,19 +3148,29 @@ impl Workspace {
         name,
         rt,
         tgt: None,
+        spare: None,
+        lw: Default::default(),
         status: 0,
         hit: None,
         stamp: 0,
       });
     }
     let mut vars = vec![];
-    for key in &gis.vars {
-      // a variable on the target elements of a transformation
-      let (name, tr) = match key.split_once('\u{1}') {
-        Some((v, t)) => (v, gis.trans.iter().position(|x| x == t)),
-        None => (key.as_str(), None),
-      };
+    for (k, key) in gis.vars.iter().enumerate() {
+      let name = key.name();
       let unknown = || Error::InvalidArgument(format!("unknown variable {name}"));
+      // a variable on the target elements of a transformation, the stand-in
+      // of a test function (factored terms: its size only, never assembled
+      // itself)
+      let tr = match key {
+        VarKey::Var(_) => None,
+        VarKey::Interp(_, t) => gis.trans.iter().position(|x| x == t),
+        VarKey::StandIn(..) => {
+          let n = gis.static_tdim(k).ok_or_else(unknown)?;
+          vars.push(GaVar::stand_in(name, n));
+          continue;
+        }
+      };
       let st = self.variables.get(name).ok_or_else(unknown)?;
       let kind = match &st.space {
         Space::Fem(_) => match (asm_args.var_mfs.get(name), tr) {
@@ -3305,11 +3405,13 @@ fn elem_loop(
     let new_pim = !old_pim.as_ref().is_some_and(|o| Arc::ptr_eq(o, pim));
     // the elements of the variables: tables, layout if they changed
     let mut relayout = false;
+    let mut dual = false;
     for (k, v) in env.vars.iter_mut().enumerate() {
       let GaKind::Fem(mf_dofs) = v.kind else {
         continue;
       };
       let pf = mf_dofs.numbering.fem_of_element(cv).unwrap();
+      dual |= matches!(pf.vectorial(), Vectorial::Dual);
       if new_pim || !v.pf.as_ref().is_some_and(|o| Arc::ptr_eq(o, pf)) {
         let d = fem_changed(v, pf, (pim, ai), pool, gis.needs_hess, m.dim())?;
         if es.dims[k] != d {
@@ -3334,29 +3436,45 @@ fn elem_loop(
     if gis.needs_elt_size {
       es.elt_size = gt.element_size(&env.geo.g)?;
     }
-    let mut jac = 0.0;
+    // what the points need
+    let lin = gt.is_linear();
+    let real = env.vars.iter().any(|v| v.real.is_some());
+    let with_b = gis.needs_b || dual || face.is_some() || real;
+    let with_x = gis.needs_x || real;
+    let curved = gis.needs_hess && !lin;
     // Normal on the zero sets of a level set mim (GetFEM
-    // ga_instruction_level_set_normal_vector)
+    // ga_instruction_level_set_normal_vector), else of the element
     let ls_normal = if face.is_none() && gis.needs_normal {
       level_sets_of_convex(asm_args, cv)?
     } else {
       vec![]
     };
-    let any_real = env.vars.iter().any(|v| v.real.is_some());
-    let lin = gt.is_linear();
-    let curved = gis.needs_hess && !lin;
+    let elt_normal = face.is_none() && gis.needs_normal && ls_normal.is_empty();
+    // computed only what is needed; the geometry once if linear
+    let mut jac = 0.0;
     es.nbpt = nb;
     for ipt in 0..nb {
       let ip = first + ipt;
       env.ip = ip;
       es.ipt = ipt;
       if ipt == 0 || !lin {
-        env.geo.at(gp, ip)?;
+        env.geo.at(gp, ip, with_b)?;
         jac = env.geo.j.abs();
         if let Some(f) = face {
           jac *= env.geo.face_normal(gt, f, &mut es.normal);
-        } else if gis.needs_normal && ls_normal.is_empty() {
+        }
+        if elt_normal {
           element_unit_normal(&env.geo, cv, &mut es.normal)?;
+        }
+        if gis.needs_kb {
+          es.k.clone_from(&env.geo.k);
+          es.b.clone_from(&env.geo.b);
+        }
+        if curved {
+          trans_hessian(&env.geo, gt, ai.point(ip), &mut env.htau);
+        }
+        if gis.needs_curvature {
+          element_curvature(&env.geo, gt, ai.point(ip), &mut es.curvature)?;
         }
       }
       if !ls_normal.is_empty() {
@@ -3369,33 +3487,24 @@ fn elem_loop(
         )?;
       }
       es.coeff = ai.coeff(ip) * jac;
-      if gis.needs_x || any_real {
+      if with_x {
         env.geo.x_at(gp, ip, &mut es.x);
-      }
-      if any_real {
-        let c = FemCtx {
-          pgt: gt,
-          g: &env.geo.g,
-          xref: ai.point(ip),
-          x: &es.x[..m.dim()],
-          k: &env.geo.k,
-          b: &env.geo.b,
-          xfem_side: 0,
-          xfem_ls: ai.level_set_of_point(ip),
-          pim: Some((pim, ip)),
-        };
-        let der = if gis.needs_hess { 2 } else { 1 };
-        real_values_at(&mut env.vars, &c, der, &gis.xfem_sides)?;
-      }
-      if gis.needs_kb {
-        es.k.clone_from(&env.geo.k);
-        es.b.clone_from(&env.geo.b);
-      }
-      if curved {
-        trans_hessian(&env.geo, gt, ai.point(ip), &mut env.htau);
-      }
-      if gis.needs_curvature {
-        element_curvature(&env.geo, gt, ai.point(ip), &mut es.curvature)?;
+        // real values read X
+        if real {
+          let c = FemCtx {
+            pgt: gt,
+            g: &env.geo.g,
+            xref: ai.point(ip),
+            x: &es.x[..m.dim()],
+            k: &env.geo.k,
+            b: &env.geo.b,
+            xfem_side: 0,
+            xfem_ls: ai.level_set_of_point(ip),
+            pim: Some((pim, ip)),
+          };
+          let der = if gis.needs_hess { 2 } else { 1 };
+          real_values_at(&mut env.vars, &c, der, &gis.xfem_sides)?;
+        }
       }
       if ipt == 0 {
         gis.run(&gis.elt_instructions, es, env)?;
@@ -3746,11 +3855,25 @@ impl Workspace {
     // contact transformations: by init_contact_transformations, for the
     // instruction sets using them
     let mut transformations = BTreeMap::new();
+    let mut cache = self.boxes_cache.0.lock().unwrap();
     for (name, t) in &self.transformations {
       if !matches!(t, InterpolateTransformation::Contact(_)) {
-        transformations.insert(name.clone(), InitializedTransformation::new(t, &self.defs)?);
+        let mut boxes = |m: &getfem_geom::mesh::MeshData| -> Result<Arc<crate::transform::Boxes>> {
+          let v = m.geometry_version();
+          match cache.get(name) {
+            Some((cv, b)) if *cv == v => Ok(b.clone()),
+            _ => {
+              let b = Arc::new(crate::transform::Boxes::new(m)?);
+              cache.insert(name.clone(), (v, b.clone()));
+              Ok(b)
+            }
+          }
+        };
+        let it = InitializedTransformation::new(t, &self.defs, &mut boxes)?;
+        transformations.insert(name.clone(), it);
       }
     }
+    drop(cache);
     Ok(AssemblyArgs {
       ims: mim.ims()?,
       var_mfs,
@@ -3852,20 +3975,23 @@ struct TPoint {
   mesh: Arc<getfem_geom::mesh::MeshData>,
   cv: usize,
   xref: Vec<f64>,
+  /// the nodes of cv, its geometry at xref
+  g: getfem_linalg::tensor::Tensor<f64>,
   geo: PointGeom,
   /// unit outward normal of the target face (neighbor element)
   normal: Option<Vec<f64>>,
 }
 
+#[derive(Default)]
 struct PtField {
   nd: usize,
   /// global indices in the variable's vector (None: not in a partial space)
   dofs: Vec<Option<usize>>,
   coef: Vec<f64>,
   /// val[i + nd*a], grad[i + nd*(a + t*r)], hess[i + nd*(a + t*(r + N*s))]
-  val: Vec<f64>,
-  grad: Vec<f64>,
-  hess: Vec<f64>,
+  base: getfem_fem::fem::RealValues,
+  /// the reference gradients (real_base_values_into)
+  work: Vec<f64>,
 }
 
 /// Where an assembly goes: entries (scalars, vectors), element matrices

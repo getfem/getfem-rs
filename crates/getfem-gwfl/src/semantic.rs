@@ -30,6 +30,9 @@ pub enum Src {
   /// the point is on
   XfemPlus,
   XfemMinus,
+  /// the stand-in of the test functions of the variable (factored terms,
+  /// ga/factor.rs): their unit directions, of their proper shape
+  StandIn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,6 +71,11 @@ pub enum Ty {
   Interpolate,
   InterpolateFilter,
   InterpolateDerivative,
+  /// the coefficients of the derivative of the target point of a contact
+  /// transformation (interpolate_name_der) w.r.t. a variable (name,
+  /// interpolate_name): der1 0, of the values of its test functions (n x
+  /// q), 1, of their gradients (n x q x n); see rewrite::derivatives
+  InterpDerCoef,
   Elementary,
   SecondaryDomain,
   XfemPlus,
@@ -826,7 +834,8 @@ impl An<'_> {
           self.test_insert(2, &n.name_test2, &n.interp_test2);
         }
       }
-      Ty::Zero | Ty::Field { .. } => {}
+      // (InterpDerCoef: made when compiling, after the analysis)
+      Ty::Zero | Ty::Field { .. } | Ty::InterpDerCoef => {}
       Ty::InterpolateDerivative => {
         // made by derivation: the derivative of transformation
         // interpolate_name_der w.r.t. variable name (read through

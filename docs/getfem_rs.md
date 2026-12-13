@@ -1,6 +1,6 @@
 # getfem_rs: Python API and GWFL reference
 
-For LLMs writing `getfem_rs` scripts. `getfem_rs` 0.9.0 is the Python module
+For LLMs writing `getfem_rs` scripts. `getfem_rs` 0.9.3 is the Python module
 of GetFEM-rs, a Rust port of the C++ finite element library GetFEM. It
 follows GetFEM's Python interface (`import getfem as gf`) but differs in
 many places. Everything below was checked against the source
@@ -220,7 +220,7 @@ default, `*` keyword-only after it.
 | `gf.eigsh(K, M=None, nev=6, sigma=0.0)` | `(vals, modes)` | The `nev` eigenvalues nearest `sigma` of `K phi = lambda M phi` (K symmetric, M symmetric positive semi-definite; None: identity), by ARPACK shift-invert with MUMPS. `vals` ascending (nev,); `modes` (nev, n), modes as ROWS, M-orthonormal. SciPy's name and defaults. Needs `nev < n`. |
 | `gf.mpi_init()` | None | See MPI above. |
 | `gf.set_num_threads(n)`, `gf.num_threads()` | None, int | Assembly threads (default 1). |
-| `gf.version()` | str | `"0.9.0"`. |
+| `gf.version()` | str | `"0.9.3"`. |
 
 ### 4.2 gf.Mesh
 

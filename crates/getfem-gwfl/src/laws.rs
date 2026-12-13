@@ -948,17 +948,17 @@ pub(crate) fn register(ops: &mut Operators) {
         let plane_strain = plane_strain && !matches!(law, Law::SaintVenantKirchhoff);
         // GetFEM: a dedicated operator for the SVK stress
         if matches!((law, kind), (Law::SaintVenantKirchhoff, Kind::Pk2)) {
-          ops.insert(&name, Arc::new(SvkSigma));
+          ops
+            .insert(&name, Arc::new(SvkSigma))
+            .expect("distinct law names");
           continue;
         }
-        ops.insert(
-          &name,
-          Arc::new(LawOp {
-            law,
-            plane_strain,
-            kind,
-          }),
-        );
+        let op = LawOp {
+          law,
+          plane_strain,
+          kind,
+        };
+        ops.insert(&name, Arc::new(op)).expect("distinct law names");
       }
     }
   }

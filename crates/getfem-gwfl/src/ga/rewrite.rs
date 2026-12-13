@@ -11,7 +11,7 @@
 //! vectors instead of the product of the gradients (81 times larger in 3D).
 
 use crate::lexer::Tok;
-use crate::semantic::{Node, Tree, Ty};
+use crate::semantic::{Der, Node, Src, Tree, Ty};
 
 // test only: the rewrite off (the reference of the tests)
 #[cfg(test)]
@@ -32,6 +32,180 @@ pub(crate) fn all(trees: &[Tree]) -> Option<Vec<Tree>> {
       .map(|(r, t)| r.unwrap_or_else(|| t.clone()))
       .collect()
   })
+}
+
+/// The trees with the derivatives of the target points of transformations
+/// (Interpolate_derivative) written on the test functions of the variable:
+/// of a contact transformation (is_contact), Cv Test_u + Cg:Grad_Test_u at
+/// the source, Cv Interpolate(Test_u, tr) at the target, the coefficients C
+/// computed by the transformation at the point (Ty::InterpDerCoef; the
+/// variable of qdim the dimension n); of another, its derivative der (a
+/// tree on test function 1; none: zero); None: nothing to rewrite,
+/// Some(None): not ported
+pub(crate) fn derivatives(
+  trees: &[Tree],
+  is_contact: impl Fn(&str) -> bool,
+  qdim: impl Fn(&str) -> Option<usize>,
+  der: &crate::ga::TransDerFn,
+) -> Option<Option<Vec<Tree>>> {
+  let at = |t: &Tree| -> Vec<usize> {
+    let mut found = vec![];
+    let mut stack: Vec<usize> = t.root.into_iter().collect();
+    while let Some(i) = stack.pop() {
+      let n = &t.n[i];
+      if n.ty == Ty::InterpolateDerivative {
+        found.push(i);
+      }
+      stack.extend(&n.children);
+    }
+    found
+  };
+  if trees.iter().all(|t| at(t).is_empty()) {
+    return None;
+  }
+  let mut out = trees.to_vec();
+  for t in &mut out {
+    // a derivative may read another transformation (nested): its own
+    // derivatives done in the next round
+    let mut rounds = 0;
+    let mut found = at(t);
+    while !found.is_empty() {
+      rounds += 1;
+      if rounds > MAX_NESTING {
+        return Some(None);
+      }
+      for i in found {
+        let n = &t.n[i];
+        let ok = if is_contact(&n.interpolate_name_der) {
+          qdim(&n.name).is_some_and(|q| contact_derivative(t, i, q))
+        } else {
+          match der(&n.interpolate_name_der, &n.name, &n.interpolate_name) {
+            Some(Some(d)) => graft(t, i, &d),
+            Some(None) => {
+              t.n[i].ty = Ty::Zero;
+              true
+            }
+            None => false,
+          }
+        };
+        if !ok {
+          return Some(None);
+        }
+      }
+      found = at(t);
+    }
+  }
+  Some(Some(out))
+}
+
+/// transformations nested at most this deep in derivatives (a cycle: not
+/// ported)
+const MAX_NESTING: usize = 16;
+
+/// the tree d (on test function 1) in place of node i of t, on the test
+/// function of node i; false if of other sizes
+fn graft(t: &mut Tree, i: usize, d: &Tree) -> bool {
+  let Some(r) = d.root else {
+    return false;
+  };
+  if d.n[r].sizes != t.n[i].sizes {
+    return false;
+  }
+  let test2 = t.n[i].test == 2;
+  // the reachable nodes of d, their places in t (the root at i)
+  let (mut order, mut stack) = (vec![], vec![r]);
+  while let Some(j) = stack.pop() {
+    order.push(j);
+    stack.extend(&d.n[j].children);
+  }
+  let mut at = vec![usize::MAX; d.n.len()];
+  for &j in &order {
+    at[j] = if j == r { i } else { t.push(d.n[j].clone()) };
+  }
+  let parent = t.n[i].parent;
+  for &j in &order {
+    let mut z = d.n[j].clone();
+    if test2 && z.test == 1 {
+      z.test = 2;
+      z.name_test2 = std::mem::take(&mut z.name_test1);
+      z.interp_test2 = std::mem::take(&mut z.interp_test1);
+    }
+    z.children = z.children.iter().map(|&c| at[c]).collect();
+    z.parent = if j == r {
+      parent
+    } else {
+      z.parent.map(|p| at[p])
+    };
+    t.n[at[j]] = z;
+  }
+  true
+}
+
+/// the contact derivative at node i of t written on the test functions of
+/// its variable (of qdim q), false if not of the form handled
+fn contact_derivative(t: &mut Tree, i: usize, q: usize) -> bool {
+  let d = t.n[i].clone();
+  let nt = d.nb_test_functions();
+  let n = match d.sizes[nt..] {
+    [n] if n == q => n,
+    _ => return false,
+  };
+  let src = if d.interpolate_name.is_empty() {
+    Src::Plain
+  } else {
+    Src::Interp
+  };
+  let zeros = |z: &mut Node| z.data = vec![0.0; z.sizes.iter().product()];
+  // a node of the tests of d: a test leaf (der) or an operation
+  let tested = |t: &mut Tree, ty: Ty, proper: &[usize], children: Vec<usize>| {
+    let mut z = d.clone();
+    z.ty = ty;
+    z.sizes.truncate(nt);
+    z.sizes.extend_from_slice(proper);
+    zeros(&mut z);
+    if matches!(ty, Ty::Field { .. }) {
+      z.interpolate_name_der.clear();
+    }
+    let z = t.push(z);
+    for &c in &children {
+      t.n[c].parent = Some(z);
+    }
+    t.n[z].children = children;
+    z
+  };
+  let coef = |t: &mut Tree, part: usize, proper: &[usize]| {
+    let mut z = Node::new(Ty::InterpDerCoef, d.pos);
+    z.test = 0;
+    z.name.clone_from(&d.name);
+    z.interpolate_name.clone_from(&d.interpolate_name);
+    z.interpolate_name_der.clone_from(&d.interpolate_name_der);
+    z.der1 = part;
+    z.sizes = proper.to_vec();
+    zeros(&mut z);
+    t.push(z)
+  };
+  let field = |der| Ty::Field {
+    src,
+    der,
+    test: true,
+  };
+  let cv = coef(t, 0, &[n, n]);
+  let tv = tested(t, field(Der::Val), &[n], vec![]);
+  let mut top = tested(t, Ty::Op(Tok::Mult), &[n], vec![cv, tv]);
+  if src == Src::Plain {
+    let cg = coef(t, 1, &[n, n, n]);
+    let tg = tested(t, field(Der::Grad), &[n, n], vec![]);
+    let g = tested(t, Ty::Op(Tok::Colon), &[n], vec![cg, tg]);
+    top = tested(t, Ty::Op(Tok::Plus), &[n], vec![top, g]);
+  }
+  // the subtree in place of node i
+  let mut z = t.n[top].clone();
+  z.parent = d.parent;
+  for &c in &z.children {
+    t.n[c].parent = Some(i);
+  }
+  t.n[i] = z;
+  true
 }
 
 /// the rewritten tree, None if nothing applies
@@ -249,4 +423,82 @@ fn contraction(t: &mut Tree, op: Ty, at: usize, b: usize, c: usize) -> usize {
   t.n[b].parent = Some(z);
   t.n[c].parent = Some(z);
   z
+}
+
+/// Scalar factors without test functions moved out of the products (`*`,
+/// `@`, `.`, `:`, `.*`): x op (s B) = s (x op B), x op (B / s) = (x op B) /
+/// s, the same on the left. For the factored terms (ga/factor.rs): the
+/// products of the stand-ins with constants then fold, the scalars (a field
+/// lambda(x)) stay outside, where the structure of the coefficients is read
+pub(crate) fn scalars_out(t: &mut Tree) {
+  let Some(r) = t.root else {
+    return;
+  };
+  // the nodes in post-order (explicit stack), then the new products
+  let (mut order, mut stack) = (vec![], vec![(r, false)]);
+  while let Some((i, done)) = stack.pop() {
+    if done {
+      order.push(i);
+    } else {
+      stack.push((i, true));
+      stack.extend(t.n[i].children.iter().map(|&c| (c, false)));
+    }
+  }
+  let mut work: std::collections::VecDeque<usize> = order.into();
+  while let Some(i) = work.pop_front() {
+    if let Some(z) = scalar_out(t, i) {
+      work.push_back(z);
+      work.push_back(i);
+    }
+  }
+}
+
+/// a factor without test functions of size 1 (a scalar, or a field of
+/// shape [1]: compiled as a scalar factor)
+fn size1(t: &Tree, i: usize) -> bool {
+  t.n[i].test == 0 && t.n[i].tensor_proper_size() == 1
+}
+
+/// node i = x op (s B) (or with B / s, or on the left) becomes s (x op B) (or
+/// (x op B) / s): the new product x op B, None if nothing applies
+fn scalar_out(t: &mut Tree, i: usize) -> Option<usize> {
+  let product = matches!(
+    t.n[i].ty,
+    Ty::Op(Tok::Mult | Tok::TMult | Tok::Dot | Tok::Colon | Tok::DotMult)
+  );
+  let [a, b] = t.n[i].children[..] else {
+    return None;
+  };
+  if !product || size1(t, a) || size1(t, b) {
+    return None;
+  }
+  // the operand s B (or B s, B / s): its scalar and its tensor
+  let factor = |o: usize| -> Option<(Tok, usize, usize)> {
+    let n = &t.n[o];
+    match (n.ty, &n.children[..]) {
+      (Ty::Op(Tok::Mult), &[x, y]) if size1(t, x) && !size1(t, y) => Some((Tok::Mult, x, y)),
+      (Ty::Op(Tok::Mult), &[x, y]) if size1(t, y) && !size1(t, x) => Some((Tok::Mult, y, x)),
+      (Ty::Op(Tok::Div), &[x, y]) if size1(t, y) => Some((Tok::Div, y, x)),
+      _ => None,
+    }
+  };
+  let (side, (op, s, bb)) = factor(b)
+    .map(|f| (1, f))
+    .or_else(|| factor(a).map(|f| (0, f)))?;
+  // the product without the scalar: node i's tests and sizes
+  let mut z = t.n[i].clone();
+  z.children = if side == 1 { vec![a, bb] } else { vec![bb, b] };
+  z.parent = Some(i);
+  let z = t.push(z);
+  for &ch in &t.n[z].children.clone() {
+    t.n[ch].parent = Some(z);
+  }
+  t.n[i].ty = Ty::Op(op);
+  t.n[i].children = if op == Tok::Div {
+    vec![z, s]
+  } else {
+    vec![s, z]
+  };
+  t.n[s].parent = Some(i);
+  Some(z)
 }

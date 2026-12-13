@@ -73,10 +73,10 @@ impl PointFunction {
       defs: &d,
       fixed: &no_data,
       inputs: &["X"],
-      vectorized: &|_| false,
       trans: &no_trans,
       trans_der: &no_der,
       internal: &|_| false,
+      stand_ins: [None, None],
     };
     // a tree of the expected size (an empty tree: zero)
     let ga_function = |t: &Tree, e: &str, want: usize| -> Result<Option<GaFunction>> {
