@@ -4,7 +4,7 @@
 
 use std::ops::{Index, IndexMut};
 
-use crate::{Error, Real, Result, Scalar};
+use crate::{Error, Result, Scalar};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tensor<T> {
@@ -279,60 +279,15 @@ pub fn inverse<T: Scalar>(a: &Tensor<T>) -> Result<Tensor<T>> {
   Ok(Lu::new(a)?.inverse())
 }
 
-/// Eigenvalues of a small symmetric real matrix (cyclic Jacobi), ascending.
-pub fn sym_eigenvalues<R: Real>(a: &Tensor<R>) -> Vec<R> {
-  let n = a.nrows();
-  let mut m = a.clone();
-  let two = R::from_f64(2.0);
-  for _ in 0..100 {
-    let off: R = (0..n)
-      .flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j)))
-      .map(|(i, j)| m[(i, j)] * m[(i, j)])
-      .sum();
-    let diag: R = (0..n).map(|i| m[(i, i)] * m[(i, i)]).sum();
-    if off <= R::epsilon() * R::epsilon() * diag || off == R::zero() {
-      break;
-    }
-    for p in 0..n {
-      for q in p + 1..n {
-        if m[(p, q)] == R::zero() {
-          continue;
-        }
-        // rotation angle from atan2, as per project rules
-        let theta = (two * m[(p, q)]).atan2(m[(q, q)] - m[(p, p)]) / two;
-        let (s, c) = sin_cos(theta);
-        for k in 0..n {
-          let (mkp, mkq) = (m[(k, p)], m[(k, q)]);
-          m[(k, p)] = c * mkp - s * mkq;
-          m[(k, q)] = s * mkp + c * mkq;
-        }
-        for k in 0..n {
-          let (mpk, mqk) = (m[(p, k)], m[(q, k)]);
-          m[(p, k)] = c * mpk - s * mqk;
-          m[(q, k)] = s * mpk + c * mqk;
-        }
-      }
-    }
-  }
-  let mut ev: Vec<R> = (0..n).map(|i| m[(i, i)]).collect();
-  ev.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-  ev
-}
-
-fn sin_cos<R: Real>(t: R) -> (R, R) {
-  let (s, c) = t.to_f64().sin_cos();
-  (R::from_f64(s), R::from_f64(c))
-}
-
 /// Extreme singular values (min, max) of a real matrix.
-pub fn singular_value_bounds<R: Real>(a: &Tensor<R>) -> (R, R) {
+pub fn singular_value_bounds(a: &Mat) -> (f64, f64) {
   let ata = if a.nrows() >= a.ncols() {
     a.tmatmul(a)
   } else {
     a.matmul(&a.transposed())
   };
-  let ev = sym_eigenvalues(&ata);
-  let clamp = |x: R| if x > R::zero() { x.sqrt() } else { R::zero() };
+  let ev = crate::dense_jacobi::sym_eigenvalues(&ata);
+  let clamp = |x: f64| x.max(0.0).sqrt();
   (clamp(ev[0]), clamp(*ev.last().unwrap()))
 }
 

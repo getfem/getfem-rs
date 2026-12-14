@@ -9,9 +9,10 @@ use getfem_geom::poly::PowerIndex;
 use getfem_linalg::tensor::Mat;
 
 use crate::fem::{DofDesc, Fem, PFem, Poly, PolyFem, Vectorial, cached, pk_basis};
-use crate::fem_transformed::{TransKind, inverse, jac};
+use crate::fem_transformed::{TransKind, jac};
 use crate::integration::classical_approx_im;
 use crate::{Error, Result};
+use getfem_linalg::tensor::inverse;
 use getfem_linalg::{vect_norm2, vect_sp};
 
 fn norient(n: usize) -> Vec<f64> {

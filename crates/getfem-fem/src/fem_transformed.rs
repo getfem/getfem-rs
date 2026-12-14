@@ -6,7 +6,7 @@
 use getfem_geom::convex_ref as cr;
 use getfem_geom::geotrans::PGeoTrans;
 use getfem_geom::poly;
-use getfem_linalg::tensor::{Lu, Mat};
+use getfem_linalg::tensor::{Mat, inverse};
 
 use crate::fem::{DofDesc, Fem, PFem, PolyFem, cached};
 use crate::{Error, Result};
@@ -336,10 +336,6 @@ pub(crate) fn morley(n: usize) -> Result<PFem> {
 /// K = G grad_ref(pgt)(xref): N x P
 pub(crate) fn jac(g: &Mat, pgt: &PGeoTrans, xref: &[f64]) -> Mat {
   g.matmul(&pgt.grad(xref))
-}
-
-pub(crate) fn inverse(a: &Mat) -> Result<Mat> {
-  Ok(Lu::new(a)?.inverse())
 }
 
 pub(crate) fn mat_trans(kind: TransKind, f: &PolyFem, g: &Mat, pgt: &PGeoTrans) -> Result<Mat> {

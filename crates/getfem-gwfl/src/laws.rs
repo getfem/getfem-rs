@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use getfem_geom::geotrans::{lu_det, lu_inverse};
+use getfem_linalg::dense_lu::{lu_det, lu_inverse};
 
 use crate::operators::{NonlinearOperator, OpResult, Operators};
 

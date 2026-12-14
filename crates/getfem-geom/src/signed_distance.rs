@@ -5,7 +5,8 @@
 
 use crate::convex_structure::{self as cs, PCvs};
 use crate::{Error, Result};
-use getfem_linalg::tensor::{Tensor, inverse, sym_eigenvalues};
+use getfem_linalg::dense_jacobi::sym_eigenvalues;
+use getfem_linalg::tensor::{Tensor, inverse};
 use getfem_linalg::{vect_dist2, vect_sp};
 
 /// A constraint f <= 0 (GetFEM mesher_signed_distance): value, gradient,

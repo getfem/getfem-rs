@@ -4,6 +4,8 @@
 
 pub mod cg;
 pub mod col_matrix;
+pub mod dense_jacobi;
+pub mod dense_lu;
 pub mod dense_qr;
 pub mod error;
 pub mod random;

@@ -217,9 +217,10 @@ fn radius_estimate(
     })
     .collect();
   let r: Vec<&[f64]> = rows.iter().map(|v| v.as_slice()).collect();
-  let vp = getfem_linalg::tensor::sym_eigenvalues(&getfem_linalg::tensor::Tensor::from_rows(&r))
-    .into_iter()
-    .fold(0.0f64, |a, v| a.max(v.abs()));
+  let vp =
+    getfem_linalg::dense_jacobi::sym_eigenvalues(&getfem_linalg::tensor::Tensor::from_rows(&r))
+      .into_iter()
+      .fold(0.0f64, |a, v| a.max(v.abs()));
   gn / vp.max(1e-10) / m.smax / 2.0
 }
 

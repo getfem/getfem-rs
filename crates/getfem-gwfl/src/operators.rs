@@ -8,7 +8,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use getfem_geom::geotrans::{lu_det, lu_inverse};
+use getfem_linalg::dense_jacobi::{positive_eigen, symmetric_eigen};
+use getfem_linalg::dense_lu::{lu_det, lu_inverse};
 use getfem_linalg::{vect_norm2, vect_norm2_sqr};
 
 pub type OpResult<T> = std::result::Result<T, String>;
@@ -398,91 +399,6 @@ impl Pade {
     }
     (dv, du)
   }
-}
-
-/// Eigenvalues and eigenvectors (columns of Q) of A of size n <= 3 if
-/// symmetric (to rounding, relative to its largest entry), by the cyclic
-/// Jacobi method on its symmetric part; None otherwise
-fn symmetric_eigen(a: &[f64], n: usize) -> Option<([f64; 9], [f64; 3])> {
-  debug_assert!(n <= 3);
-  let (mut amax, mut dmax) = (0.0f64, 0.0f64);
-  for j in 0..n {
-    for i in 0..n {
-      amax = amax.max(a[i + n * j].abs());
-      dmax = dmax.max((a[i + n * j] - a[j + n * i]).abs());
-    }
-  }
-  if dmax > 4.0 * f64::EPSILON * amax {
-    return None;
-  }
-  let mut s = [0.0; 9];
-  for j in 0..n {
-    for i in 0..n {
-      s[i + n * j] = (a[i + n * j] + a[j + n * i]) / 2.0;
-    }
-  }
-  let mut q = [0.0; 9];
-  match n {
-    1 => jacobi::<1>(&mut s, &mut q),
-    2 => jacobi::<2>(&mut s, &mut q),
-    _ => jacobi::<3>(&mut s, &mut q),
-  }
-  let mut l = [0.0; 3];
-  (0..n).for_each(|i| l[i] = s[i * (n + 1)]);
-  Some((q, l))
-}
-
-/// The cyclic Jacobi method on the symmetric s (N x N, column-major): s
-/// diagonal, q its eigenvectors (N fixed: the loops unrolled)
-fn jacobi<const N: usize>(s: &mut [f64; 9], q: &mut [f64; 9]) {
-  (0..N).for_each(|i| q[i * (N + 1)] = 1.0);
-  let frob2: f64 = s[..N * N].iter().map(|x| x * x).sum();
-  for _ in 0..50 {
-    let mut off = 0.0;
-    for j in 1..N {
-      for p in 0..j {
-        off += s[p + N * j] * s[p + N * j];
-      }
-    }
-    if off <= f64::EPSILON.powi(3) * frob2 {
-      break;
-    }
-    for j in 1..N {
-      for p in 0..j {
-        let apj = s[p + N * j];
-        if apj == 0.0 {
-          continue;
-        }
-        // the rotation in the (p, j) plane zeroing s_pj
-        let th = (s[j + N * j] - s[p + N * p]) / (2.0 * apj);
-        let t = th.signum() / (th.abs() + (th * th + 1.0).sqrt());
-        let c = 1.0 / (t * t + 1.0).sqrt();
-        let sn = t * c;
-        for k in 0..N {
-          let (x, y) = (s[k + N * p], s[k + N * j]);
-          s[k + N * p] = c * x - sn * y;
-          s[k + N * j] = sn * x + c * y;
-        }
-        for k in 0..N {
-          let (x, y) = (s[p + N * k], s[j + N * k]);
-          s[p + N * k] = c * x - sn * y;
-          s[j + N * k] = sn * x + c * y;
-        }
-        s[p + N * j] = 0.0;
-        s[j + N * p] = 0.0;
-        for k in 0..N {
-          let (x, y) = (q[k + N * p], q[k + N * j]);
-          q[k + N * p] = c * x - sn * y;
-          q[k + N * j] = sn * x + c * y;
-        }
-      }
-    }
-  }
-}
-
-/// symmetric_eigen if positive definite (the domain of the spectral log)
-fn positive_eigen(a: &[f64], n: usize) -> Option<([f64; 9], [f64; 3])> {
-  symmetric_eigen(a, n).filter(|(_, l)| l[..n].iter().all(|&x| x > 0.0))
 }
 
 /// exp[a, b] = (exp a - exp b)/(a - b) = exp((a+b)/2) sinh(x)/x, x = (a-b)/2

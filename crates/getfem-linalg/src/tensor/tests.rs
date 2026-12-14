@@ -1,4 +1,5 @@
 use super::*;
+use crate::dense_jacobi::sym_eigenvalues;
 
 fn close(a: f64, b: f64) -> bool {
   (a - b).abs() <= 1e-12 * (1.0 + b.abs())

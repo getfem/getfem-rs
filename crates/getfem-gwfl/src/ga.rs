@@ -8,7 +8,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use getfem_fem::precomp::GeoPrecomp;
-use getfem_geom::geotrans::{PGeoTrans, compute_K_matrix, lu_det, pseudo_inverse_small};
+use getfem_geom::geotrans::{PGeoTrans, compute_K_matrix, pseudo_inverse_small};
+use getfem_linalg::dense_lu::lu_det;
 use getfem_linalg::tensor::Mat;
 use getfem_xsmm::{Gemm, GemmShape};
 
@@ -687,7 +688,7 @@ impl InstructionSet {
         }
       }
     }
-    if getfem_geom::geotrans::lu_inverse(inv, n) == 0.0 {
+    if getfem_linalg::dense_lu::lu_inverse(inv, n) == 0.0 {
       let names: Vec<&str> = cd.q.iter().map(|&q| self.vars[q as usize].name()).collect();
       m.cw = w;
       return Err(Error::InvalidArgument(format!(
